@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Downloader Hub</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="nav">
+    <div class="brand">
+      <img src="icon.png" alt="" />
+      <span>Downloader Hub</span>
+    </div>
+    <button class="nav-item active" data-tab="download">
+      <svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
+      <span data-i18n="nav.download"></span>
+      <span class="badge hidden" id="activeBadge"></span>
+    </button>
+    <button class="nav-item" data-tab="history">
+      <svg viewBox="0 0 24 24"><path d="M12 7v5l3 2M3.5 12a8.5 8.5 0 1 0 2.5-6M3 4v4h4"/></svg>
+      <span data-i18n="nav.history"></span>
+    </button>
+    <button class="nav-item" data-tab="settings">
+      <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+      <span data-i18n="nav.settings"></span>
+    </button>
+    <div class="nav-foot">
+      <div class="chip" id="toolsChip"><span class="dot"></span><span id="toolsChipText"></span></div>
+      <div class="chip" id="bridgeChip" title=""><span class="dot ok"></span><span data-i18n="nav.extensionReady"></span></div>
+      <div class="ver" id="version"></div>
+    </div>
+  </aside>
+
+  <main>
+    <!-- DOWNLOAD -->
+    <section class="tab" id="tab-download">
+      <header class="hero">
+        <h1 data-i18n="download.title"></h1>
+        <p data-i18n="download.subtitle"></p>
+      </header>
+
+      <form class="urlbar" id="urlForm" autocomplete="off">
+        <svg class="link-ico" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+        <input id="url" type="text" spellcheck="false" data-i18n-ph="download.placeholder" />
+        <button type="button" class="ghost" id="pasteBtn" data-i18n="download.paste"></button>
+        <button type="submit" class="primary" id="getBtn">
+          <span class="spinner hidden"></span><span data-i18n="download.get"></span>
+        </button>
+      </form>
+      <div class="sites">
+        <span>TikTok</span><span>YouTube</span><span>Instagram</span><span>Facebook</span><span>X</span><span>SoundCloud</span><span data-i18n="download.more"></span>
+      </div>
+
+      <div class="card setup hidden" id="setupCard">
+        <div class="setup-head">
+          <span class="spinner"></span>
+          <div>
+            <strong data-i18n="setup.title"></strong>
+            <p data-i18n="setup.body"></p>
+          </div>
+        </div>
+        <div id="setupList"></div>
+        <div class="setup-error hidden" id="setupError">
+          <span id="setupErrorText"></span>
+          <button class="ghost" id="setupRetry" data-i18n="setup.retry"></button>
+        </div>
+      </div>
+
+      <div class="notice error hidden" id="probeError"></div>
+
+      <div class="card probe hidden" id="probeCard">
+        <div class="media">
+          <div class="thumb"><img id="thumb" alt="" referrerpolicy="no-referrer" /><span class="duration" id="duration"></span></div>
+          <div class="media-body">
+            <span class="site-tag" id="siteTag"></span>
+            <h2 id="mediaTitle"></h2>
+            <div class="meta" id="mediaMeta"></div>
+          </div>
+        </div>
+        <div class="q-group" id="videoGroup">
+          <div class="q-label" data-i18n="quality.video"></div>
+          <div class="qualities" id="videoQ"></div>
+        </div>
+        <div class="q-group" id="audioGroup">
+          <div class="q-label" data-i18n="quality.audio"></div>
+          <div class="qualities" id="audioQ"></div>
+        </div>
+        <div class="probe-actions">
+          <span class="hint" id="qualityHint"></span>
+          <button class="primary big" id="dlBtn">
+            <svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
+            <span data-i18n="download.button"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <h3 data-i18n="download.queue"></h3>
+        <button class="link" id="clearDone" data-i18n="download.clearDone"></button>
+      </div>
+      <div class="jobs" id="jobs"></div>
+      <div class="empty" id="jobsEmpty">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
+        <p data-i18n="download.empty"></p>
+      </div>
+    </section>
+
+    <!-- HISTORY -->
+    <section class="tab hidden" id="tab-history">
+      <header class="hero row">
+        <div>
+          <h1 data-i18n="history.title"></h1>
+          <p data-i18n="history.subtitle"></p>
+        </div>
+        <div class="row-actions">
+          <button class="ghost" id="openFolderBtn" data-i18n="history.openFolder"></button>
+          <button class="ghost danger" id="clearHistory" data-i18n="history.clear"></button>
+        </div>
+      </header>
+      <input class="search" id="historySearch" type="search" data-i18n-ph="history.search" />
+      <div class="history" id="historyList"></div>
+      <div class="empty hidden" id="historyEmpty">
+        <svg viewBox="0 0 24 24"><path d="M12 7v5l3 2M3.5 12a8.5 8.5 0 1 0 2.5-6M3 4v4h4"/></svg>
+        <p data-i18n="history.empty"></p>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="tab hidden" id="tab-settings">
+      <header class="hero">
+        <h1 data-i18n="settings.title"></h1>
+        <p data-i18n="settings.subtitle"></p>
+      </header>
+
+      <div class="card settings">
+        <h4 data-i18n="settings.general"></h4>
+        <label class="row-set">
+          <div><strong data-i18n="settings.autostart"></strong><p data-i18n="settings.autostartHint"></p></div>
+          <input type="checkbox" class="switch" data-key="autostart" />
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.startMinimized"></strong><p data-i18n="settings.startMinimizedHint"></p></div>
+          <input type="checkbox" class="switch" data-key="start_minimized" />
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.closeToTray"></strong><p data-i18n="settings.closeToTrayHint"></p></div>
+          <input type="checkbox" class="switch" data-key="close_to_tray" />
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.notify"></strong><p data-i18n="settings.notifyHint"></p></div>
+          <input type="checkbox" class="switch" data-key="notify" />
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.language"></strong></div>
+          <select data-key="language">
+            <option value="auto" data-i18n="settings.langAuto"></option>
+            <option value="vi">Tiếng Việt</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="card settings">
+        <h4 data-i18n="settings.downloads"></h4>
+        <div class="row-set">
+          <div class="grow"><strong data-i18n="settings.folder"></strong><p class="mono" id="folderPath"></p></div>
+          <button class="ghost" id="changeFolder" data-i18n="settings.change"></button>
+        </div>
+        <label class="row-set">
+          <div><strong data-i18n="settings.defaultQuality"></strong><p data-i18n="settings.defaultQualityHint"></p></div>
+          <select data-key="default_quality">
+            <option value="best" data-i18n="quality.best"></option>
+            <option value="2160">4K (2160p)</option>
+            <option value="1440">2K (1440p)</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
+            <option value="audio-mp3">MP3</option>
+            <option value="audio-m4a">M4A</option>
+          </select>
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.folderPerSite"></strong><p data-i18n="settings.folderPerSiteHint"></p></div>
+          <input type="checkbox" class="switch" data-key="folder_per_site" />
+        </label>
+        <label class="row-set">
+          <div><strong data-i18n="settings.preferH264"></strong><p data-i18n="settings.preferH264Hint"></p></div>
+          <input type="checkbox" class="switch" data-key="prefer_h264" />
+        </label>
+      </div>
+
+      <div class="card settings">
+        <h4 data-i18n="settings.extension"></h4>
+        <label class="row-set">
+          <div><strong data-i18n="settings.bridge"></strong><p data-i18n="settings.bridgeHint"></p></div>
+          <input type="checkbox" class="switch" data-key="bridge_enabled" />
+        </label>
+        <div class="howto" data-i18n-html="settings.extensionHowto"></div>
+      </div>
+
+      <div class="card settings">
+        <h4 data-i18n="settings.tools"></h4>
+        <label class="row-set">
+          <div><strong data-i18n="settings.autoUpdate"></strong><p data-i18n="settings.autoUpdateHint"></p></div>
+          <input type="checkbox" class="switch" data-key="auto_update" />
+        </label>
+        <div class="tools-grid" id="toolsGrid"></div>
+        <div class="row-actions">
+          <button class="ghost" id="updateBtn"><span class="spinner hidden"></span><span data-i18n="settings.updateNow"></span></button>
+          <button class="ghost" id="reinstallBtn" data-i18n="settings.installMissing"></button>
+        </div>
+        <p class="hint" id="updateResult"></p>
+      </div>
+
+      <p class="legal" data-i18n="settings.legal"></p>
+    </section>
+  </main>
+</div>
+<div class="toast hidden" id="toast"></div>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
