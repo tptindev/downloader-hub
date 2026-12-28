@@ -232,10 +232,25 @@ pub async fn update_ytdlp(app: &AppHandle) -> Result<String, String> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
+    let last = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string();
     if out.status.success() {
         Ok(last)
     } else {
         Err(last)
     }
+}
+
+/// yt-dlp plugin pack shipped inside the exe (Douyin without cookies,
+/// Kuaishou, Bilibili 412 fallback). Source: `plugins/dlh/...`.
+const CHINA_PLUGIN: &str = include_str!("../plugins/dlh/yt_dlp_plugins/extractor/dlh_china.py");
+
+/// Folder to pass to `--plugin-dirs`; writes the plugin pack when it changed.
+pub fn plugins_dir(app: &AppHandle) -> Option<PathBuf> {
+    let root = app.path().app_local_data_dir().ok()?.join("plugins");
+    let file = root.join("dlh").join("yt_dlp_plugins").join("extractor").join("dlh_china.py");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(CHINA_PLUGIN) {
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, CHINA_PLUGIN).ok()?;
+    }
+    Some(root)
 }

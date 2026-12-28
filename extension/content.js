@@ -15,6 +15,21 @@
     [/(^|\.)soundcloud\.com$/, /^\/[^/]+\/[^/]+/],
     [/(^|\.)bilibili\.com$/, /^\/video\//],
     [/(^|\.)reddit\.com$/, /^\/r\/[^/]+\/comments\//],
+    // China
+    [/(^|\.)douyin\.com$/, /^\/(video|note)\/\d+|^\/(jingxuan|discover|user|search|follow|root|hot)?.*$/, () => /[?&](modal_id|vid)=\d+/.test(location.search) || /^\/(video|note)\/\d+/.test(location.pathname)],
+    [/(^|\.)kuaishou\.com$/, /^\/(short-video|video)\/[\w-]+/],
+    [/(^|\.)xiaohongshu\.com$/, /^\/(explore|discovery\/item)\/[0-9a-f]+/],
+    [/(^|\.)weibo\.(com|cn)$/, /^\/(tv\/show\/|\d+\/[A-Za-z0-9]+|detail\/)/],
+    [/(^|\.)ixigua\.com$/, /^\/\d+/],
+    [/(^|\.)youku\.com$/, /^\/v_show\//],
+    [/(^|\.)iqiyi\.com$/, /^\/v_/],
+    [/^v\.qq\.com$/, /^\/x\/(cover|page)\//],
+    [/(^|\.)mgtv\.com$/, /^\/b\/\d+\/\d+/],
+    [/(^|\.)acfun\.cn$/, /^\/v\/ac\d+/],
+    [/(^|\.)zhihu\.com$/, /^\/zvideo\/\d+/],
+    [/(^|\.)toutiao\.com$/, /^\/(video|article)\/\d+/],
+    [/(^|\.)huya\.com$/, /^\/video\/play\/\d+/],
+    [/(^|\.)douyu\.com$/, /^\/show\/[\w]+/],
   ];
 
   const OPTIONS = [
@@ -28,7 +43,7 @@
 
   function isVideoPage() {
     const host = location.hostname.replace(/^www\.|^m\./, "");
-    return VIDEO_PAGES.some(([h, p]) => h.test(host) && p.test(location.pathname));
+    return VIDEO_PAGES.some(([h, p, extra]) => h.test(host) && (extra ? extra() : p.test(location.pathname)));
   }
 
   const host = document.createElement("div");
@@ -126,4 +141,6 @@
     if (location.href !== last) { last = location.href; menu.classList.remove("open"); update(); }
   }, 700);
   update();
+  // Let the app refresh this site's cookies (only for sites that need them).
+  chrome.runtime.sendMessage({ type: "sync-cookies" }).catch(() => {});
 })();

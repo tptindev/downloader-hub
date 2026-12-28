@@ -23,16 +23,81 @@ async function ping() {
   }
 }
 
+// Sites whose video needs the browser's cookies (fresh visitor cookies or a
+// login for HD). Only these sites' cookies are ever read, and they only go to
+// the app on 127.0.0.1. Each group shares one login.
+const COOKIE_SITES = [
+  ["douyin.com", "iesdouyin.com"],
+  ["bilibili.com"],
+  ["kuaishou.com"],
+  ["xiaohongshu.com"],
+  ["weibo.com", "weibo.cn"],
+  ["ixigua.com"],
+  ["youku.com"],
+  ["iqiyi.com"],
+  ["v.qq.com"],
+  ["mgtv.com"],
+  ["acfun.cn"],
+  ["zhihu.com"],
+  ["toutiao.com"],
+  ["huya.com"],
+  ["douyu.com"],
+];
+const ALIASES = { "b23.tv": "bilibili.com", "xhslink.com": "xiaohongshu.com" };
+
+function cookieGroup(url) {
+  let host;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return null; }
+  for (const [alias, site] of Object.entries(ALIASES)) {
+    if (host === alias || host.endsWith("." + alias)) host = site;
+  }
+  return COOKIE_SITES.find((g) => g.some((d) => host === d || host.endsWith("." + d))) || null;
+}
+
+async function cookiesFor(url) {
+  const group = cookieGroup(url);
+  if (!group) return [];
+  const lists = await Promise.all(group.map((domain) => chrome.cookies.getAll({ domain }).catch(() => [])));
+  return lists.flat().map((c) => ({
+    domain: c.domain, name: c.name, value: c.value, path: c.path, secure: c.secure,
+    httpOnly: c.httpOnly, hostOnly: c.hostOnly, expirationDate: c.expirationDate,
+  }));
+}
+
+// Keeps the app's copy fresh when the user opens one of those sites, so links
+// pasted into the app (or given to Claude/Codex) work too. Once per site per 10 min.
+const lastSync = new Map();
+async function syncCookies(url) {
+  const group = cookieGroup(url);
+  if (!group) return;
+  const key = group[0];
+  if (Date.now() - (lastSync.get(key) || 0) < 10 * 60 * 1000) return;
+  const cookies = await cookiesFor(url);
+  if (!cookies.length) return;
+  try {
+    const r = await fetch(`${BRIDGE}/cookies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cookies }),
+      signal: AbortSignal.timeout(2000),
+    });
+    if (r.ok) lastSync.set(key, Date.now());
+  } catch { /* app not running: try again next visit */ }
+}
+
 function deepLink(url, quality) {
   return `downloaderhub://add?url=${encodeURIComponent(url)}&q=${encodeURIComponent(quality)}`;
 }
 
-async function sendToApp({ url, quality = "default", title, tabId }) {
+async function sendToApp({ url, quality = "default", title, tabId, pageUrl }) {
+  // Cookies of the video's site (or of the page it was found on).
+  let cookies = await cookiesFor(url);
+  if (!cookies.length && pageUrl) cookies = await cookiesFor(pageUrl);
   try {
     const r = await fetch(`${BRIDGE}/download`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, quality, title }),
+      body: JSON.stringify({ url, quality, title, cookies }),
       signal: AbortSignal.timeout(4000),
     });
     const j = await r.json().catch(() => ({}));
@@ -78,7 +143,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const media = info.srcUrl && /^https?:/.test(info.srcUrl) ? info.srcUrl : null;
   const url = info.linkUrl || media || info.pageUrl;
   if (!url || !/^https?:/.test(url)) return;
-  const res = await sendToApp({ url, quality, tabId: tab?.id });
+  const res = await sendToApp({ url, quality, tabId: tab?.id, pageUrl: info.pageUrl });
   if (res.ok && res.via === "bridge") notify(quality === "ask" ? "Opened in Downloader Hub" : "Download started");
   else if (!res.ok) notify(res.error === "not_running" ? "Downloader Hub is not running. Start the app and try again." : res.error);
 });
@@ -87,6 +152,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type === "ping") {
     ping().then(reply);
     return true;
+  }
+  if (msg?.type === "sync-cookies" && sender.tab?.url) {
+    syncCookies(sender.tab.url);
+    return false;
   }
   if (msg?.type === "download") {
     sendToApp({ url: msg.url, quality: msg.quality, title: msg.title, tabId: msg.tabId ?? sender.tab?.id }).then(reply);
