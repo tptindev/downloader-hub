@@ -7,14 +7,21 @@ Loaded by yt-dlp through ``--plugin-dirs`` (the app passes this folder).
 * KuaishouDLH  – Kuaishou (快手) through the mobile share page (yt-dlp has none).
 * BiliBili     – override: when bilibili.com answers 412 (anti-bot, common
                  outside China) fall back to the public player APIs.
+* TikTok       – override: shop videos (with a cart) have no video link in the
+                 web data, only the audio. The browser extension sends the MP4
+                 links its player loaded (file in DLH_TIKTOK_HINTS); the one
+                 whose length matches the video is added as a format.
 """
 
 import json
+import os
 import re
+import struct
 import urllib.parse
 
 from yt_dlp.extractor.bilibili import BiliBiliIE
 from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.extractor.tiktok import TikTokIE
 from yt_dlp.utils import (
     ExtractorError,
     float_or_none,
@@ -343,3 +350,151 @@ class BiliBiliDLHIE(BiliBiliIE, plugin_name='dlh'):
             'webpage_url': f'https://www.bilibili.com/video/{video_id}' + (f'?p={page_no}' if page_no > 1 else ''),
             'formats': formats,
         }
+
+
+# --------------------------------------------------------------------- TikTok
+_MP4_CODECS = {'avc1': 'h264', 'avc3': 'h264', 'hvc1': 'h265', 'hev1': 'h265', 'av01': 'av01'}
+
+
+def _mp4_boxes(buf, start, end):
+    i = start
+    while i + 8 <= end:
+        size, kind = struct.unpack('>I4s', buf[i:i + 8])
+        head = 8
+        if size == 1:
+            if i + 16 > end:
+                return
+            size, head = struct.unpack('>Q', buf[i + 8:i + 16])[0], 16
+        elif size == 0:
+            size = end - i
+        if size < head:
+            return
+        yield kind, i + head, min(i + size, end)
+        i += size
+
+
+def _mp4_info(data):
+    """Duration and tracks of an MP4 from its first bytes (``moov`` comes first
+    in TikTok's files). Returns ``{duration, video: {codec, w, h} | None, audio}``."""
+    out = {'duration': None, 'video': None, 'audio': False}
+
+    def walk(start, end, track):
+        for kind, a, b in _mp4_boxes(data, start, end):
+            if kind in (b'mdia', b'minf', b'stbl'):
+                walk(a, b, track)
+            elif kind == b'tkhd' and b - a >= 84:
+                w, h = struct.unpack('>II', data[b - 8:b])
+                track['w'], track['h'] = w >> 16, h >> 16
+            elif kind == b'hdlr' and b - a >= 12:
+                track['type'] = data[a + 8:a + 12]
+            elif kind == b'stsd' and b - a >= 16:
+                track['codec'] = data[a + 12:a + 16].decode('latin-1')
+
+    for kind, s, e in _mp4_boxes(data, 0, len(data)):
+        if kind != b'moov':
+            continue
+        for k, a, b in _mp4_boxes(data, s, e):
+            if k == b'mvhd' and b - a >= 20:
+                if data[a] == 1 and b - a >= 32:
+                    scale, length = struct.unpack('>IQ', data[a + 20:a + 32])
+                else:
+                    scale, length = struct.unpack('>II', data[a + 12:a + 20])
+                if scale:
+                    out['duration'] = length / scale
+            elif k == b'trak':
+                track = {}
+                walk(a, b, track)
+                if track.get('type') == b'vide':
+                    out['video'] = track
+                elif track.get('type') == b'soun':
+                    out['audio'] = True
+    return out
+
+
+def _tiktok_hint(video_id):
+    path = os.environ.get('DLH_TIKTOK_HINTS')
+    if not path or not video_id:
+        return None
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            return (json.load(f) or {}).get(str(video_id))
+    except (OSError, ValueError):
+        return None
+
+
+class TikTokDLHIE(TikTokIE, plugin_name='dlh'):
+    """yt-dlp's TikTok extractor. For shop videos, whose web data hides the
+    video, adds the link the browser played (sent by the extension). Sets
+    ``dlh_shop_video`` when the picture could not be had."""
+
+    _PLAYED_HEADERS = {'Referer': 'https://www.tiktok.com/'}
+    _HEAD_BYTES = 512 * 1024
+
+    def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
+        self._dlh_shop = False
+        info = super()._parse_aweme_video_web(aweme_detail, webpage_url, video_id, extract_flat)
+        if self._dlh_shop:
+            info['dlh_shop_video'] = True
+        return info
+
+    def _extract_web_formats(self, aweme_detail):
+        formats = super()._extract_web_formats(aweme_detail)
+        if any(f.get('vcodec') != 'none' for f in formats) or aweme_detail.get('imagePost'):
+            return formats
+        shop = bool(aweme_detail.get('isECVideo'))
+        played = self._played_format(aweme_detail)
+        if played:
+            formats.append(played)
+        elif shop:
+            self._dlh_shop = True
+            self.report_warning(
+                'TikTok shop video: TikTok only gives the audio to links. Open the video in the '
+                'browser and use the Downloader Hub button there to get the picture.')
+        return formats
+
+    def _played_format(self, aweme_detail):
+        video_id = str(aweme_detail.get('id') or '')
+        hint = _tiktok_hint(video_id)
+        if not hint:
+            return None
+        # The played links only answer with the browser's tiktok.com cookies.
+        for c in hint.get('cookies') or []:
+            if c.get('name') and c.get('domain'):
+                self._set_cookie(
+                    c['domain'], c['name'], c.get('value') or '',
+                    expire_time=int_or_none(c.get('expirationDate')),
+                    path=c.get('path') or '/', secure=bool(c.get('secure')))
+        want = int_or_none(traverse_obj(aweme_detail, ('video', 'duration')))
+        for url in hint.get('urls') or []:
+            if not url_or_none(url):
+                continue
+            urlh = self._request_webpage(
+                url, video_id, 'Checking a link played in the browser', fatal=False,
+                headers={**self._PLAYED_HEADERS, 'Range': f'bytes=0-{self._HEAD_BYTES - 1}'})
+            if not urlh:
+                continue
+            try:
+                data = urlh.read(self._HEAD_BYTES)
+            except Exception:
+                continue
+            info = _mp4_info(data)
+            video = info['video']
+            if not video:
+                continue
+            if want and (info['duration'] is None or abs(info['duration'] - want) > 1.5):
+                continue
+            size = self._search_regex(r'/(\d+)\s*$', urlh.headers.get('Content-Range') or '', 'size', default=None)
+            return {
+                'format_id': 'played',
+                'format_note': 'played in browser',
+                'url': url,
+                'ext': 'mp4',
+                'vcodec': _MP4_CODECS.get(video.get('codec'), video.get('codec')),
+                'acodec': 'aac' if info['audio'] else 'none',
+                'width': video.get('w') or None,
+                'height': video.get('h') or None,
+                'filesize': int_or_none(size),
+                'http_headers': self._PLAYED_HEADERS,
+            }
+        self.report_warning('None of the links played in the browser matches this video')
+        return None

@@ -104,6 +104,9 @@ pub struct Info {
     pub has_video: bool,
     pub has_audio: bool,
     pub entries: usize,
+    /// TikTok shop video whose picture TikTok hides from links: only the
+    /// extension (on the open video) can get it. Set by the dlh plugin.
+    pub shop_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -169,6 +172,10 @@ fn base_command(app: &AppHandle, t: &ToolPaths, url: &str) -> Result<tokio::proc
     // Cookies the browser extension sent for this site (Douyin web, Bilibili HD…).
     if let Some(c) = crate::cookies::file_for_url(app, url) {
         cmd.arg("--cookies").arg(c);
+    }
+    // Played MP4 links of TikTok shop videos, for the dlh plugin.
+    if let Some(h) = crate::cookies::tiktok_hints_file(app) {
+        cmd.env("DLH_TIKTOK_HINTS", h);
     }
     #[cfg(windows)]
     cmd.creation_flags(tools::CREATE_NO_WINDOW);
@@ -280,6 +287,7 @@ pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
         audio_size: best_audio,
         has_video,
         has_audio,
+        shop_video: !has_video && v.get("dlh_shop_video").and_then(|b| b.as_bool()).unwrap_or(false),
     })
 }
 
@@ -478,6 +486,8 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
             "post_process:DLH_PP",
             "--print",
             "after_move:DLH_FILE|%(filepath)s",
+            "--print",
+            "after_move:DLH_SHOP|%(dlh_shop_video|)s",
             "--",
             &url,
         ]);
@@ -506,6 +516,8 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
     let mut lines = BufReader::new(stdout).lines();
     let mut files: Vec<String> = Vec::new();
     let mut targets: Vec<String> = Vec::new();
+    // Set by the dlh plugin: a TikTok shop video it could not get the picture of.
+    let mut shop_audio_only = false;
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("DLH_P|") {
@@ -545,6 +557,8 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
             targets.push(f.to_string());
         } else if line == "DLH_PP" {
             emit(&app, JobEvent { id: id.clone(), kind: "processing".into(), ..Default::default() });
+        } else if let Some(flag) = line.strip_prefix("DLH_SHOP|") {
+            shop_audio_only = flag == "True" && files.last().is_some_and(|f| is_audio_file(f));
         } else if let Some(file) = line.strip_prefix("DLH_FILE|") {
             files.push(file.to_string());
             emit(&app, JobEvent { id: id.clone(), kind: "file".into(), file: Some(file.into()), ..Default::default() });
@@ -567,6 +581,10 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
             remove_partials(std::path::Path::new(t));
         }
         JobEvent { id, kind: "cancelled".into(), ..Default::default() }
+    } else if status.success() && !playlist && shop_audio_only && !quality.starts_with("audio") {
+        // Shop video without a usable played link: say so instead of leaving
+        // an audio-only file that looks like a finished video.
+        JobEvent { id, kind: "error".into(), message: Some(TIKTOK_SHOP_MSG.into()), file: files.last().cloned(), ..Default::default() }
     } else if status.success() && !files.is_empty() {
         JobEvent { id, kind: "done".into(), file: files.last().cloned(), count: Some(files.len() as u32), ..Default::default() }
     } else {
@@ -578,6 +596,18 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
     };
     emit(&app, ev);
     Ok(())
+}
+
+/// The UI translates this exact message (`job.tiktokShop`).
+pub const TIKTOK_SHOP_MSG: &str = "TikTok shop video: TikTok only gives the audio to links. \
+Open the video in your browser, let it play, then use the Downloader Hub button on the page.";
+
+fn is_audio_file(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(crate::library::kind_of)
+        == Some("audio")
 }
 
 /// Deletes what a cancelled download leaves next to `target`: `.part` files,

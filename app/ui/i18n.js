@@ -69,6 +69,7 @@ const I18N = {
     "quality.hintVideo": "Saved as MP4. Video and audio are merged automatically.",
     "quality.hintAudio": "Audio is extracted with cover art and tags.",
     "quality.hintTikTok": "TikTok: saved without watermark.",
+    "quality.tiktokShop": "TikTok shop video: TikTok only gives the audio to links. To get the picture, open the video in your browser, let it play, then press the Downloader Hub button on the page.",
 
     "job.queued": "Starting…",
     "job.downloading": "Downloading",
@@ -79,6 +80,7 @@ const I18N = {
     "job.doneMany": "Done · {n} files",
     "job.cancelled": "Cancelled",
     "job.failed": "Failed",
+    "job.tiktokShop": "Only the audio was saved: this is a TikTok shop video. To get the picture, open it in your browser, let it play, then press the Downloader Hub button on the page.",
     "job.left": "left",
     "job.item": "Item {i}/{n}",
     "job.cancel": "Cancel",
@@ -209,6 +211,7 @@ const I18N = {
     "quality.hintVideo": "Lưu dạng MP4. Video và tiếng được ghép tự động.",
     "quality.hintAudio": "Tách âm thanh, kèm ảnh bìa và thông tin bài.",
     "quality.hintTikTok": "TikTok: tải không logo.",
+    "quality.tiktokShop": "Video bán hàng TikTok: TikTok chỉ cho tải tiếng qua link. Muốn có hình, mở video trên trình duyệt, để video phát rồi bấm nút Downloader Hub trên trang.",
 
     "job.queued": "Đang bắt đầu…",
     "job.downloading": "Đang tải",
@@ -219,6 +222,7 @@ const I18N = {
     "job.doneMany": "Xong · {n} tệp",
     "job.cancelled": "Đã huỷ",
     "job.failed": "Lỗi",
+    "job.tiktokShop": "Chỉ lưu được tiếng: đây là video bán hàng TikTok. Muốn có hình, mở video trên trình duyệt, để video phát rồi bấm nút Downloader Hub trên trang.",
     "job.left": "còn lại",
     "job.item": "Mục {i}/{n}",
     "job.cancel": "Huỷ",

@@ -41,6 +41,41 @@
     ["ask", "Choose in app…"],
   ];
 
+  // TikTok shop videos (with a cart) carry no video link in the page data, so
+  // yt-dlp only finds the audio. Remember the MP4 links this tab's player has
+  // loaded, with the video id the page showed then; only links seen on the
+  // video being downloaded are sent, and the app also checks their length.
+  const isTikTok = /(^|\.)tiktok\.com$/.test(location.hostname);
+  const playedMedia = []; // { url, id }, newest first
+  const videoId = (href) => { try { return new URL(href, location.href).pathname.match(/\/video\/(\d+)/)?.[1] || null; } catch { return null; } };
+  function rememberMedia(name) {
+    const id = videoId(location.href);
+    if (!id) return;
+    try {
+      const u = new URL(name);
+      if (u.protocol !== "https:" || !/(^|\.)(tiktok|tiktokcdn|tiktokcdn-us|tiktokv)\.com$/.test(u.hostname)) return;
+      if (u.searchParams.get("mime_type") !== "video_mp4") return;
+    } catch { return; }
+    const i = playedMedia.findIndex((m) => m.url === name);
+    if (i >= 0) playedMedia.splice(i, 1);
+    playedMedia.unshift({ url: name, id });
+    playedMedia.length = Math.min(playedMedia.length, 30);
+  }
+  function mediaFor(href) {
+    const id = videoId(href);
+    return id ? playedMedia.filter((m) => m.id === id).map((m) => m.url).slice(0, 12) : [];
+  }
+  if (isTikTok) {
+    try {
+      new PerformanceObserver((list) => list.getEntries().forEach((e) => rememberMedia(e.name)))
+        .observe({ type: "resource", buffered: true });
+    } catch { /* no resource timing: shop videos stay audio-only */ }
+    // The popup and the context menu ask for them through the service worker.
+    chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+      if (msg?.type === "played-media") reply(mediaFor(msg.url || ""));
+    });
+  }
+
   function isVideoPage() {
     const host = location.hostname.replace(/^www\.|^m\./, "");
     return VIDEO_PAGES.some(([h, p, extra]) => h.test(host) && (extra ? extra() : p.test(location.pathname)));
@@ -116,7 +151,8 @@
     const url = location.href;
     const title = document.title.replace(/\s*[-|]\s*(YouTube|TikTok)\s*$/i, "");
     try {
-      const res = await chrome.runtime.sendMessage({ type: "download", url, quality: b.dataset.q, title });
+      const media = isTikTok ? mediaFor(url) : undefined;
+      const res = await chrome.runtime.sendMessage({ type: "download", url, quality: b.dataset.q, title, media });
       if (res?.ok) toast(res.via === "deeplink" ? "Starting Downloader Hub…" : b.dataset.q === "ask" ? "Opened in Downloader Hub" : "Download started ✓");
       else toast(res?.error === "not_running" ? "Downloader Hub is not running." : res?.error || "Failed", true);
     } catch {

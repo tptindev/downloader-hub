@@ -204,6 +204,7 @@ function updateHint() {
   const p = state.probe;
   let h = state.selected.startsWith("audio") ? t("quality.hintAudio") : t("quality.hintVideo");
   if (p && /tiktok/i.test(p.site)) h += " " + t("quality.hintTikTok");
+  if (p?.shop_video) h = t("quality.tiktokShop");
   $("#qualityHint").textContent = h;
   $$("#probeCard .q").forEach((b) => b.classList.toggle("sel", b.dataset.q === state.selected));
 }
@@ -275,7 +276,10 @@ function jobStatusText(j) {
     case "processing": return (j.count > 1 ? t("job.item", { i: j.index, n: j.count }) + " · " : "") + t("job.processing");
     case "done": return j.files > 1 ? t("job.doneMany", { n: j.files }) : `${t("job.done")} · ${j.file || ""}`;
     case "cancelled": return t("job.cancelled");
-    case "error": return `${t("job.failed")}: ${j.message || ""}`;
+    case "error":
+      // Shop video saved as audio only (exact text from downloader.rs).
+      if (/^TikTok shop video:/.test(j.message || "")) return t("job.tiktokShop");
+      return `${t("job.failed")}: ${j.message || ""}`;
   }
   return "";
 }
