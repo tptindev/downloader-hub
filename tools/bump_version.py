@@ -1,7 +1,8 @@
 """Tăng version của Downloader Hub ở mọi nơi cùng lúc.
 
 Version nằm ở 4 tệp, phải luôn khớp nhau:
-  app/src-tauri/tauri.conf.json   (nguồn chính: tên bộ cài, CI đọc ở đây)
+  app/src-tauri/tauri.conf.json   (nguồn chính: tên bộ cài, CI đọc ở đây; bundle.windows.wix.version
+                                   là x.y.z vì MSI không nhận hậu tố -beta)
   app/src-tauri/Cargo.toml        (env!("CARGO_PKG_VERSION") hiện trong app và /ping)
   app/package.json
   extension/manifest.json         (Chrome chỉ nhận số dạng 1-4 phần số, không có -beta)
@@ -35,13 +36,18 @@ MANIFEST = ROOT / "extension/manifest.json"
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 
 
+WIX = re.compile(r'("wix"\s*:\s*\{\s*"version"\s*:\s*")([^"]+)(")')
+
+
 def read_versions() -> dict[str, str]:
+    wix = WIX.search(TAURI.read_text("utf-8"))
     cargo = re.search(r'(?m)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', CARGO.read_text("utf-8"), re.S)
     return {
         "tauri.conf.json": json.loads(TAURI.read_text("utf-8"))["version"],
         "Cargo.toml": cargo.group(1) if cargo else "?",
         "package.json": json.loads(PKG.read_text("utf-8"))["version"],
         "manifest.json": json.loads(MANIFEST.read_text("utf-8"))["version"],
+        "tauri.conf.json wix": wix.group(2) if wix else "?",
     }
 
 
@@ -53,7 +59,7 @@ def ext_version(v: str) -> str:
 def check_consistent() -> str:
     vs = read_versions()
     main = vs["tauri.conf.json"]
-    bad = {k: v for k, v in vs.items() if (ext_version(main) if k == "manifest.json" else main) != v}
+    bad = {k: v for k, v in vs.items() if (ext_version(main) if k in ("manifest.json", "tauri.conf.json wix") else main) != v}
     if bad:
         print(f"Version không khớp (chuẩn: tauri.conf.json = {main}):")
         for k, v in bad.items():
@@ -87,6 +93,11 @@ def replace_json_version(path: Path, new: str) -> None:
 
 def write_versions(new: str) -> None:
     replace_json_version(TAURI, new)
+    t = TAURI.read_text("utf-8")
+    t, n = WIX.subn(rf"\g<1>{ext_version(new)}\g<3>", t, count=1)
+    if n != 1:
+        sys.exit(f"Không tìm thấy bundle.windows.wix.version trong {TAURI}")
+    TAURI.write_text(t, "utf-8", newline="")
     replace_json_version(PKG, new)
     replace_json_version(MANIFEST, ext_version(new))
     text = CARGO.read_text("utf-8")

@@ -51,5 +51,6 @@ CI lỗi: sửa rồi phát hành bằng version mới. Không gắn lại tag c
 
 ## Bản thử
 
-`python tools/bump_version.py 0.3.0-beta --tag`, release note `v0.3.0-beta.md`. Manifest extension chỉ nhận số nên ghi
+`python tools/bump_version.py 0.3.0-beta --tag`, release note `v0.3.0-beta.md`. Manifest extension và bản MSI
+(`bundle.windows.wix.version`) chỉ nhận số nên ghi
 `0.3.0`. Lên chính thức: `python tools/bump_version.py patch --tag` → `0.3.0`.
