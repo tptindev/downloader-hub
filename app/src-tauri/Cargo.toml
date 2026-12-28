@@ -1,6 +1,6 @@
 [package]
 name = "downloader-hub"
-version = "0.1.0"
+version = "0.2.0-beta"
 description = "Download TikTok, YouTube and 1000+ sites without watermark"
 authors = ["nupst"]
 edition = "2021"
