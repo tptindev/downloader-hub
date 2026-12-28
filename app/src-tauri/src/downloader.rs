@@ -1,9 +1,10 @@
 //! Runs yt-dlp: probing a link for its info/qualities, and downloading with
-//! live progress events sent to the UI.
+//! live progress. Jobs live here (not in the UI) so the bridge and the MCP
+//! server can start and follow them too.
 
 use crate::settings::Settings;
 use crate::tools::{self, ToolPaths};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -11,9 +12,79 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-/// Running downloads: job id -> process id (and cancelled flag).
+/// One download, as the UI, the bridge and MCP see it.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Job {
+    pub id: String,
+    pub url: String,
+    pub quality: String,
+    pub playlist: bool,
+    pub title: Option<String>,
+    /// Who started it: "app", "extension", "mcp".
+    pub source: String,
+    /// queued | progress | processing | done | error | cancelled
+    pub status: String,
+    pub percent: Option<f64>,
+    pub speed: Option<f64>,
+    pub eta: Option<f64>,
+    pub downloaded: Option<f64>,
+    pub total: Option<f64>,
+    pub stream: Option<String>,
+    pub index: Option<u32>,
+    pub count: Option<u32>,
+    /// Last finished file.
+    pub file: Option<String>,
+    pub files: Vec<String>,
+    pub error: Option<String>,
+    pub created: u64,
+    pub finished: Option<u64>,
+}
+
+impl Job {
+    pub fn running(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "progress" | "processing")
+    }
+}
+
 #[derive(Default)]
-pub struct Jobs(pub Mutex<HashMap<String, (u32, bool)>>);
+pub struct JobsInner {
+    list: Vec<Job>,
+    /// Running process per job, and whether it was cancelled.
+    procs: HashMap<String, (u32, bool)>,
+}
+
+#[derive(Default)]
+pub struct Jobs(pub Mutex<JobsInner>);
+
+const KEEP_FINISHED: usize = 200;
+
+pub fn list_jobs(app: &AppHandle) -> Vec<Job> {
+    app.state::<Jobs>().0.lock().unwrap().list.clone()
+}
+
+pub fn get_job(app: &AppHandle, id: &str) -> Option<Job> {
+    app.state::<Jobs>().0.lock().unwrap().list.iter().find(|j| j.id == id).cloned()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartRequest {
+    /// The UI may pick its own id; otherwise one is made.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub url: String,
+    #[serde(default = "default_quality")]
+    pub quality: String,
+    #[serde(default)]
+    pub playlist: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+fn default_quality() -> String {
+    "default".into()
+}
 
 #[derive(Debug, Serialize)]
 pub struct Info {
@@ -40,6 +111,8 @@ pub struct JobEvent {
     pub id: String,
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<Job>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
@@ -63,7 +136,14 @@ pub struct JobEvent {
     pub message: Option<String>,
 }
 
-fn base_command(t: &ToolPaths) -> Result<tokio::process::Command, String> {
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn base_command(app: &AppHandle, t: &ToolPaths, url: &str) -> Result<tokio::process::Command, String> {
     let ytdlp = t
         .ytdlp
         .as_ref()
@@ -82,6 +162,13 @@ fn base_command(t: &ToolPaths) -> Result<tokio::process::Command, String> {
     }
     if let Some(ff) = &t.ffmpeg {
         cmd.arg("--ffmpeg-location").arg(ff);
+    }
+    if let Some(dir) = tools::plugins_dir(app) {
+        cmd.arg("--plugin-dirs").arg(dir);
+    }
+    // Cookies the browser extension sent for this site (Douyin web, Bilibili HD…).
+    if let Some(c) = crate::cookies::file_for_url(app, url) {
+        cmd.arg("--cookies").arg(c);
     }
     #[cfg(windows)]
     cmd.creation_flags(tools::CREATE_NO_WINDOW);
@@ -124,7 +211,7 @@ fn size_of(f: &Value) -> Option<u64> {
 
 pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
     let t = tools::resolve(app);
-    let mut cmd = base_command(&t)?;
+    let mut cmd = base_command(app, &t, url)?;
     cmd.args(["-J", "--flat-playlist", "--no-playlist", "--extractor-retries", "3", "--", url]);
     let out = cmd.output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -144,8 +231,18 @@ pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
     });
 
     let formats = v.get("formats").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-    let is_video = |f: &Value| f.get("vcodec").and_then(|c| c.as_str()).is_some_and(|c| c != "none");
-    let is_audio = |f: &Value| f.get("acodec").and_then(|c| c.as_str()).is_some_and(|c| c != "none");
+    // Some sites don't name codecs: a format with a size is still video.
+    let codec = |f: &Value, k: &str| f.get(k).and_then(|c| c.as_str()).map(str::to_string);
+    let is_video = |f: &Value| match codec(f, "vcodec").as_deref() {
+        Some("none") => false,
+        Some(c) if c != "unknown" => true,
+        _ => f.get("height").and_then(num).is_some(),
+    };
+    let is_audio = |f: &Value| match codec(f, "acodec").as_deref() {
+        Some("none") => false,
+        Some(c) if c != "unknown" => true,
+        _ => codec(f, "vcodec").as_deref() != Some("none") || f.get("height").is_none(),
+    };
 
     let best_audio = formats
         .iter()
@@ -165,8 +262,8 @@ pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
     resolutions.sort_unstable_by(|a, b| b.cmp(a));
     sizes.retain(|_, s| *s > 0);
 
-    let has_video = formats.iter().any(|f| is_video(f)) || (formats.is_empty() && kind == "video");
-    let has_audio = formats.iter().any(|f| is_audio(f)) || formats.is_empty();
+    let has_video = formats.iter().any(is_video) || (formats.is_empty() && kind == "video");
+    let has_audio = formats.iter().any(is_audio) || formats.is_empty();
 
     Ok(Info {
         id: s("id").unwrap_or_default(),
@@ -216,24 +313,128 @@ pub fn format_args(quality: &str, prefer_h264: bool) -> Vec<String> {
     }
 }
 
-fn emit(app: &AppHandle, ev: JobEvent) {
+/// Applies an event to the registry, then tells the UI.
+fn emit(app: &AppHandle, mut ev: JobEvent) {
+    {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        if let Some(j) = inner.list.iter_mut().find(|j| j.id == ev.id) {
+            match ev.kind.as_str() {
+                "start" => {
+                    if !j.playlist {
+                        if let Some(t) = &ev.title {
+                            j.title = Some(t.clone());
+                        }
+                    }
+                    j.index = ev.index;
+                    j.count = ev.count;
+                    j.status = "progress".into();
+                    j.percent = None;
+                }
+                "progress" => {
+                    j.status = "progress".into();
+                    j.percent = ev.percent;
+                    j.speed = ev.speed;
+                    j.eta = ev.eta;
+                    j.downloaded = ev.downloaded;
+                    j.total = ev.total;
+                    j.stream = ev.stream.clone();
+                }
+                "processing" => j.status = "processing".into(),
+                "file" => {
+                    if let Some(f) = &ev.file {
+                        j.file = Some(f.clone());
+                        j.files.push(f.clone());
+                    }
+                }
+                "done" | "error" | "cancelled" => {
+                    j.status = ev.kind.clone();
+                    j.finished = Some(now());
+                    if ev.kind == "error" {
+                        j.error = ev.message.clone();
+                    }
+                    if ev.file.is_some() {
+                        j.file = ev.file.clone();
+                    }
+                    ev.job = Some(j.clone());
+                }
+                _ => {}
+            }
+        }
+    }
     let _ = app.emit("job", ev);
+}
+
+fn new_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("j{t:x}{n:x}")
+}
+
+/// Registers a job and starts it in the background. Returns its id.
+pub fn start(app: &AppHandle, req: StartRequest) -> String {
+    let settings: Settings = app.state::<crate::AppState>().settings.lock().unwrap().clone();
+    let quality = match req.quality.as_str() {
+        "" | "default" | "ask" => settings.default_quality.clone(),
+        q => q.to_string(),
+    };
+    let id = req.id.filter(|s| !s.is_empty() && s.len() < 64).unwrap_or_else(new_id);
+    let job = Job {
+        id: id.clone(),
+        url: req.url,
+        quality,
+        playlist: req.playlist,
+        title: req.title,
+        source: req.source.unwrap_or_else(|| "app".into()),
+        status: "queued".into(),
+        created: now(),
+        ..Default::default()
+    };
+    {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        inner.list.retain(|j| j.id != id);
+        inner.list.push(job.clone());
+        // Forget the oldest finished jobs.
+        let finished = inner.list.iter().filter(|j| !j.running()).count();
+        if finished > KEEP_FINISHED {
+            let mut drop = finished - KEEP_FINISHED;
+            inner.list.retain(|j| {
+                if drop > 0 && !j.running() {
+                    drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    let _ = app.emit("job", JobEvent { id: id.clone(), kind: "created".into(), job: Some(job), ..Default::default() });
+
+    let app2 = app.clone();
+    let id2 = id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = download(app2.clone(), id2.clone(), settings).await {
+            emit(&app2, JobEvent { id: id2, kind: "error".into(), message: Some(e), ..Default::default() });
+        }
+    });
+    id
 }
 
 fn parse_f(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok()
 }
 
-pub async fn download(
-    app: AppHandle,
-    id: String,
-    url: String,
-    quality: String,
-    playlist: bool,
-    settings: Settings,
-) -> Result<(), String> {
+async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), String> {
+    let job = get_job(&app, &id).ok_or("job not found")?;
+    let (url, quality, playlist) = (job.url, job.quality, job.playlist);
     let t = tools::resolve(&app);
-    let mut cmd = base_command(&t)?;
+    let mut cmd = base_command(&app, &t, &url)?;
 
     std::fs::create_dir_all(&settings.download_dir)
         .map_err(|e| format!("Cannot create download folder: {e}"))?;
@@ -272,6 +473,8 @@ pub async fn download(
             "--print",
             "before_dl:DLH_START|%(playlist_index|)s|%(playlist_count|)s|%(title)s",
             "--print",
+            "before_dl:DLH_TMP|%(filename)s",
+            "--print",
             "post_process:DLH_PP",
             "--print",
             "after_move:DLH_FILE|%(filepath)s",
@@ -281,7 +484,7 @@ pub async fn download(
 
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start yt-dlp: {e}"))?;
     if let Some(pid) = child.id() {
-        app.state::<Jobs>().0.lock().unwrap().insert(id.clone(), (pid, false));
+        app.state::<Jobs>().0.lock().unwrap().procs.insert(id.clone(), (pid, false));
     }
     emit(&app, JobEvent { id: id.clone(), kind: "queued".into(), ..Default::default() });
 
@@ -302,6 +505,7 @@ pub async fn download(
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
     let mut files: Vec<String> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("DLH_P|") {
@@ -337,6 +541,8 @@ pub async fn download(
             let count = p.next().and_then(|s| s.parse().ok());
             let title = p.next().map(str::to_string);
             emit(&app, JobEvent { id: id.clone(), kind: "start".into(), title, index, count, ..Default::default() });
+        } else if let Some(f) = line.strip_prefix("DLH_TMP|") {
+            targets.push(f.to_string());
         } else if line == "DLH_PP" {
             emit(&app, JobEvent { id: id.clone(), kind: "processing".into(), ..Default::default() });
         } else if let Some(file) = line.strip_prefix("DLH_FILE|") {
@@ -352,10 +558,14 @@ pub async fn download(
         .0
         .lock()
         .unwrap()
+        .procs
         .remove(&id)
         .is_some_and(|(_, c)| c);
 
     let ev = if cancelled {
+        for t in &targets {
+            remove_partials(std::path::Path::new(t));
+        }
         JobEvent { id, kind: "cancelled".into(), ..Default::default() }
     } else if status.success() && !files.is_empty() {
         JobEvent { id, kind: "done".into(), file: files.last().cloned(), count: Some(files.len() as u32), ..Default::default() }
@@ -370,16 +580,36 @@ pub async fn download(
     Ok(())
 }
 
-pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
+/// Deletes what a cancelled download leaves next to `target`: `.part` files,
+/// fragments and unmerged `.f123` streams. Finished files are kept.
+fn remove_partials(target: &std::path::Path) {
+    let (Some(dir), Some(stem)) = (target.parent(), target.file_stem().and_then(|s| s.to_str())) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(stem).filter(|r| r.starts_with('.')) else { continue };
+        let partial = rest.ends_with(".part")
+            || rest.contains(".part-Frag")
+            || rest.ends_with(".ytdl")
+            || rest.starts_with(".temp.")
+            || (rest.starts_with(".f") && rest[2..].chars().next().is_some_and(|c| c.is_ascii_digit()));
+        if partial {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Stops a running job. Returns false if it was not running.
+pub fn cancel(app: &AppHandle, id: &str) -> Result<bool, String> {
     let pid = {
         let state = app.state::<Jobs>();
-        let mut jobs = state.0.lock().unwrap();
-        match jobs.get_mut(id) {
+        let mut inner = state.0.lock().unwrap();
+        match inner.procs.get_mut(id) {
             Some(entry) => {
                 entry.1 = true;
                 entry.0
             }
-            None => return Ok(()),
+            None => return Ok(false),
         }
     };
     // yt-dlp.exe is a PyInstaller bundle that spawns a child, so kill the tree.
@@ -391,5 +621,5 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
         cmd.creation_flags(tools::CREATE_NO_WINDOW);
     }
     cmd.output().map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }

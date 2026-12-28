@@ -4,8 +4,11 @@
 //! `Origin` header, and only extension origins are accepted, so ordinary web
 //! pages cannot trigger downloads. The `Host` header is checked to block DNS
 //! rebinding.
+//!
+//! Requests without `Origin` come from local programs (the `--mcp` server,
+//! curl); browsers always send one on cross-origin requests.
 
-use crate::AppState;
+use crate::{cookies, downloader, library, AppState};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use tauri::{AppHandle, Emitter, Manager};
@@ -61,6 +64,177 @@ pub fn submit(app: &AppHandle, req: ExternalRequest) {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DownloadBody {
+    url: String,
+    #[serde(default = "ask")]
+    quality: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    playlist: bool,
+    /// Cookies of the page's site, sent by the extension (stay on this PC).
+    #[serde(default)]
+    cookies: Vec<cookies::BrowserCookie>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn is_http(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+fn read_body(req: &mut tiny_http::Request, limit: u64) -> String {
+    let mut body = String::new();
+    let _ = req.as_reader().take(limit).read_to_string(&mut body);
+    body
+}
+
+type Resp = Response<std::io::Cursor<Vec<u8>>>;
+
+fn err(status: u16, msg: impl Into<String>, o: Option<&str>) -> Resp {
+    json(status, &serde_json::json!({"ok": false, "error": msg.into()}), o)
+}
+
+/// Is `path` a media file inside the download folder? Only those may be opened.
+fn inside_downloads(app: &AppHandle, path: &str) -> Option<std::path::PathBuf> {
+    let dir = app.state::<AppState>().settings.lock().unwrap().download_dir.clone();
+    let root = std::fs::canonicalize(dir).ok()?;
+    let p = std::fs::canonicalize(path).ok()?;
+    let media = p.extension().and_then(|e| e.to_str()).and_then(library::kind_of).is_some();
+    (p.starts_with(&root) && p.is_file() && media).then_some(p)
+}
+
+fn handle(app: &AppHandle, req: &mut tiny_http::Request, origin: Option<&str>) -> Resp {
+    let o = origin;
+    let enabled = app.state::<AppState>().settings.lock().unwrap().bridge_enabled;
+    let method = req.method().clone();
+    let full = url::Url::parse(&format!("http://127.0.0.1{}", req.url())).ok();
+    let path = full.as_ref().map(|u| u.path().to_string()).unwrap_or_default();
+    let query = |k: &str| {
+        full.as_ref()
+            .and_then(|u| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned()))
+    };
+    // The extension switch only gates browser requests; local tools (MCP) have no Origin.
+    if origin.is_some() && !enabled && method == Method::Post {
+        return err(423, "Browser extension is turned off in the app settings.", o);
+    }
+    match (&method, path.as_str()) {
+        (&Method::Options, _) => json(204, &(), o),
+        (&Method::Get, "/ping") => json(
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "app": "Downloader Hub",
+                "version": env!("CARGO_PKG_VERSION"),
+                "enabled": enabled,
+                "api": 2,
+            }),
+            o,
+        ),
+        (&Method::Post, "/download") => {
+            let Ok(b) = serde_json::from_str::<DownloadBody>(&read_body(req, 1024 * 1024)) else {
+                return err(400, "invalid body", o);
+            };
+            if !is_http(&b.url) {
+                return err(400, "invalid url", o);
+            }
+            if !b.cookies.is_empty() {
+                if let Err(e) = cookies::save(app, &b.cookies) {
+                    eprintln!("cookies: {e}");
+                }
+            }
+            if b.quality == "ask" {
+                submit(app, ExternalRequest { url: b.url, quality: b.quality, title: b.title });
+                return json(200, &serde_json::json!({"ok": true, "asked": true}), o);
+            }
+            let source = b.source.unwrap_or_else(|| if origin.is_some() { "extension".into() } else { "local".into() });
+            let id = downloader::start(
+                app,
+                downloader::StartRequest { id: None, url: b.url, quality: b.quality, playlist: b.playlist, title: b.title, source: Some(source) },
+            );
+            json(200, &serde_json::json!({"ok": true, "job_id": id}), o)
+        }
+        (&Method::Post, "/cookies") => {
+            #[derive(Deserialize)]
+            struct B {
+                cookies: Vec<cookies::BrowserCookie>,
+            }
+            match serde_json::from_str::<B>(&read_body(req, 1024 * 1024)) {
+                Ok(b) => match cookies::save(app, &b.cookies) {
+                    Ok(sites) => json(200, &serde_json::json!({"ok": true, "sites": sites}), o),
+                    Err(e) => err(500, e, o),
+                },
+                Err(_) => err(400, "invalid body", o),
+            }
+        }
+        (&Method::Post, "/probe") => {
+            #[derive(Deserialize)]
+            struct B {
+                url: String,
+            }
+            match serde_json::from_str::<B>(&read_body(req, 64 * 1024)) {
+                Ok(b) if is_http(&b.url) => {
+                    match tauri::async_runtime::block_on(downloader::probe(app, b.url.trim())) {
+                        Ok(info) => json(200, &serde_json::json!({"ok": true, "info": info}), o),
+                        Err(e) => err(422, e, o),
+                    }
+                }
+                _ => err(400, "invalid url", o),
+            }
+        }
+        (&Method::Get, "/jobs") => json(200, &serde_json::json!({"ok": true, "jobs": downloader::list_jobs(app)}), o),
+        (&Method::Get, p) if p.starts_with("/jobs/") => match downloader::get_job(app, &p[6..]) {
+            Some(j) => json(200, &serde_json::json!({"ok": true, "job": j}), o),
+            None => err(404, "no such job", o),
+        },
+        (&Method::Post, "/cancel") => {
+            #[derive(Deserialize)]
+            struct B {
+                id: String,
+            }
+            match serde_json::from_str::<B>(&read_body(req, 4096)) {
+                Ok(b) => match downloader::cancel(app, &b.id) {
+                    Ok(was) => json(200, &serde_json::json!({"ok": true, "cancelled": was}), o),
+                    Err(e) => err(500, e, o),
+                },
+                Err(_) => err(400, "invalid body", o),
+            }
+        }
+        (&Method::Get, "/library") => {
+            let dir = app.state::<AppState>().settings.lock().unwrap().download_dir.clone();
+            let limit = query("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).min(1000);
+            let files = library::list(&dir, query("q").as_deref(), query("kind").as_deref(), limit);
+            json(200, &serde_json::json!({"ok": true, "dir": dir, "files": files}), o)
+        }
+        (&Method::Post, "/open") => {
+            #[derive(Deserialize)]
+            struct B {
+                path: String,
+                #[serde(default)]
+                reveal: bool,
+            }
+            let Ok(b) = serde_json::from_str::<B>(&read_body(req, 8192)) else {
+                return err(400, "invalid body", o);
+            };
+            let Some(p) = inside_downloads(app, &b.path) else {
+                return err(403, "only media files inside the download folder can be opened", o);
+            };
+            use tauri_plugin_opener::OpenerExt;
+            let r = if b.reveal {
+                app.opener().reveal_item_in_dir(&p)
+            } else {
+                app.opener().open_path(p.to_string_lossy(), None::<&str>)
+            };
+            match r {
+                Ok(()) => json(200, &serde_json::json!({"ok": true}), o),
+                Err(e) => err(500, e.to_string(), o),
+            }
+        }
+        _ => err(404, "not found", o),
+    }
+}
+
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         let server = match Server::http(("127.0.0.1", PORT)) {
@@ -82,44 +256,15 @@ pub fn start(app: AppHandle) {
             let origin = get(&req, "Origin");
             let origin_ok = origin.as_deref().is_none_or(allowed_origin);
             if !host_ok || !origin_ok {
-                let _ = req.respond(json(403, &serde_json::json!({"ok": false, "error": "forbidden"}), None));
+                let _ = req.respond(err(403, "forbidden", None));
                 continue;
             }
-            let o = origin.as_deref();
-            let enabled = app.state::<AppState>().settings.lock().unwrap().bridge_enabled;
-            let method = req.method().clone();
-            let path = req.url().to_string();
-            let resp = match (&method, path.as_str()) {
-                (&Method::Options, _) => json(204, &(), o),
-                (&Method::Get, "/ping") => json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "app": "Downloader Hub",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "enabled": enabled,
-                    }),
-                    o,
-                ),
-                (&Method::Post, "/download") if !enabled => json(
-                    423,
-                    &serde_json::json!({"ok": false, "error": "Browser extension is turned off in the app settings."}),
-                    o,
-                ),
-                (&Method::Post, "/download") => {
-                    let mut body = String::new();
-                    let _ = req.as_reader().take(64 * 1024).read_to_string(&mut body);
-                    match serde_json::from_str::<ExternalRequest>(&body) {
-                        Ok(r) if r.url.starts_with("http://") || r.url.starts_with("https://") => {
-                            submit(&app, r);
-                            json(200, &serde_json::json!({"ok": true}), o)
-                        }
-                        _ => json(400, &serde_json::json!({"ok": false, "error": "invalid url"}), o),
-                    }
-                }
-                _ => json(404, &serde_json::json!({"ok": false, "error": "not found"}), o),
-            };
-            let _ = req.respond(resp);
+            // Probing takes seconds: answer each request on its own thread.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let resp = handle(&app, &mut req, origin.as_deref());
+                let _ = req.respond(resp);
+            });
         }
     });
 }

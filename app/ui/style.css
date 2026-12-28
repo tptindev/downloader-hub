@@ -214,3 +214,14 @@ select:focus { border-color: var(--accent); }
   main { padding: 24px; }
   .thumb { width: 160px; }
 }
+
+/* settings: saved cookies, MCP snippets */
+.row-set.static { cursor: default; align-items: flex-start; }
+.cookie-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cookie-list .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 12px; }
+.cookie-list .chip button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 6px; }
+.cookie-list .chip button:hover { color: var(--text); }
+.mcp-block { margin-top: 10px; }
+.mcp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.mcp-head button { margin-left: auto; }
+.mcp-block pre { margin: 0; background: var(--bg-2); border-radius: 10px; padding: 10px 12px; font-size: 12px; white-space: pre-wrap; }

@@ -199,6 +199,19 @@
           <input type="checkbox" class="switch" data-key="bridge_enabled" />
         </label>
         <div class="howto" data-i18n-html="settings.extensionHowto"></div>
+        <div class="row-set static">
+          <div class="grow"><strong data-i18n="settings.cookies"></strong><p data-i18n="settings.cookiesHint"></p>
+            <div class="cookie-list" id="cookieList"></div></div>
+          <button class="ghost sm" id="clearCookies" data-i18n="settings.cookiesClearAll"></button>
+        </div>
+      </div>
+
+      <div class="card settings">
+        <h4 data-i18n="settings.mcp"></h4>
+        <p class="hint" data-i18n="settings.mcpHint"></p>
+        <div class="mcp-block"><div class="mcp-head"><strong>Claude Code</strong><button class="ghost sm" data-copy="claudeCode" data-i18n="settings.copy"></button></div><pre class="mono" id="mcpClaudeCode"></pre></div>
+        <div class="mcp-block"><div class="mcp-head"><strong>Codex</strong> <span class="hint" data-i18n="settings.mcpCodexWhere"></span><button class="ghost sm" data-copy="codex" data-i18n="settings.copy"></button></div><pre class="mono" id="mcpCodex"></pre></div>
+        <div class="mcp-block"><div class="mcp-head"><strong>Claude Desktop</strong> <span class="hint" data-i18n="settings.mcpDesktopWhere"></span><button class="ghost sm" data-copy="claudeDesktop" data-i18n="settings.copy"></button></div><pre class="mono" id="mcpClaudeDesktop"></pre></div>
       </div>
 
       <div class="card settings">

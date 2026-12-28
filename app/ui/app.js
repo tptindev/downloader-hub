@@ -241,8 +241,20 @@ function startDownload({ url, title, quality, playlist = false, thumbnail, site 
   const id = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   state.jobs.set(id, { id, url, title: title || url, quality, playlist, thumbnail, site: site || siteOf(url), status: "queued", started: Date.now() });
   renderJobs();
-  invoke("start_download", { id, url, quality, playlist });
+  invoke("start_download", { id, url, quality, playlist, title: title || null });
   return id;
+}
+
+// Jobs started outside this window (extension, MCP, before the UI loaded).
+function adoptJob(job) {
+  if (!job || state.jobs.has(job.id)) return;
+  const status = job.status === "progress" || job.status === "processing" || job.status === "queued" ? job.status : job.status;
+  state.jobs.set(job.id, {
+    id: job.id, url: job.url, title: job.title || job.url, quality: job.quality, playlist: job.playlist,
+    site: siteOf(job.url), status, percent: job.percent, speed: job.speed, eta: job.eta,
+    downloaded: job.downloaded, total: job.total, stream: job.stream, index: job.index, count: job.count,
+    file: job.file, files: (job.files || []).length, message: job.error, source: job.source, started: job.created * 1000,
+  });
 }
 
 function jobStatusText(j) {
@@ -325,6 +337,7 @@ function scheduleRender() {
 }
 
 listen("job", ({ payload: ev }) => {
+  if (ev.kind === "created") { adoptJob(ev.job); scheduleRender(); return; }
   const j = state.jobs.get(ev.id);
   if (!j) return;
   switch (ev.kind) {
@@ -445,6 +458,36 @@ $("#updateBtn").addEventListener("click", async () => {
 });
 $("#reinstallBtn").addEventListener("click", async () => { showTab("download"); await runSetup(); refreshTools(); });
 
+// ------------------------------------------------------------------ saved cookies, MCP setup
+async function renderCookies() {
+  const list = await invoke("cookies_list");
+  $("#clearCookies").classList.toggle("hidden", !list.length);
+  $("#cookieList").innerHTML = list.length
+    ? list.map((c) => `<span class="chip" title="${c.count}">${esc(c.site)}<button data-site="${esc(c.site)}" aria-label="${esc(t("settings.cookiesClear"))}">×</button></span>`).join("")
+    : `<span class="hint">${esc(t("settings.cookiesNone"))}</span>`;
+}
+$("#cookieList").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-site]");
+  if (!b) return;
+  await invoke("cookies_clear", { site: b.dataset.site });
+  renderCookies();
+});
+$("#clearCookies").addEventListener("click", async () => { await invoke("cookies_clear", { site: null }); renderCookies(); });
+
+let mcpSetup = null;
+async function renderMcp() {
+  mcpSetup = await invoke("mcp_setup");
+  $("#mcpClaudeCode").textContent = mcpSetup.claudeCode;
+  $("#mcpCodex").textContent = mcpSetup.codex;
+  $("#mcpClaudeDesktop").textContent = mcpSetup.claudeDesktop;
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-copy]");
+  if (!b || !mcpSetup) return;
+  try { await navigator.clipboard.writeText(mcpSetup[b.dataset.copy]); toast(t("settings.copied")); }
+  catch (err) { toast(String(err)); }
+});
+
 // ------------------------------------------------------------------ links from the extension / deep links
 async function drainExternal() {
   const reqs = await invoke("take_external");
@@ -468,6 +511,9 @@ listen("external", drainExternal);
   setLang(state.settings.language);
   applyI18n();
   renderSettings();
+  for (const job of await invoke("list_jobs")) adoptJob(job);
+  renderCookies();
+  renderMcp();
   renderJobs();
   const info = await invoke("app_info");
   $("#version").textContent = `v${info.version}`;

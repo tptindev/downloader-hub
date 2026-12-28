@@ -1,5 +1,8 @@
 mod bridge;
+mod cookies;
 mod downloader;
+mod library;
+pub mod mcp;
 mod settings;
 mod tools;
 
@@ -129,24 +132,56 @@ async fn probe(app: AppHandle, url: String) -> Result<downloader::Info, String> 
 }
 
 #[tauri::command]
-fn start_download(app: AppHandle, id: String, url: String, quality: String, playlist: bool) {
-    let s = settings_of(&app);
-    let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let job = id.clone();
-        if let Err(e) = downloader::download(app2.clone(), id, url, quality, playlist, s).await {
-            use tauri::Emitter;
-            let _ = app2.emit(
-                "job",
-                downloader::JobEvent { id: job, kind: "error".into(), message: Some(e), ..Default::default() },
-            );
-        }
-    });
+fn start_download(app: AppHandle, id: Option<String>, url: String, quality: String, playlist: bool, title: Option<String>) -> String {
+    downloader::start(
+        &app,
+        downloader::StartRequest { id, url, quality, playlist, title, source: Some("app".into()) },
+    )
 }
 
 #[tauri::command]
-fn cancel_download(app: AppHandle, id: String) -> Result<(), String> {
+fn list_jobs(app: AppHandle) -> Vec<downloader::Job> {
+    downloader::list_jobs(&app)
+}
+
+#[tauri::command]
+fn cancel_download(app: AppHandle, id: String) -> Result<bool, String> {
     downloader::cancel(&app, &id)
+}
+
+#[tauri::command]
+async fn list_library(app: AppHandle, query: Option<String>, kind: Option<String>, limit: Option<usize>) -> Vec<library::MediaFile> {
+    let dir = settings_of(&app).download_dir;
+    tauri::async_runtime::spawn_blocking(move || {
+        library::list(&dir, query.as_deref(), kind.as_deref(), limit.unwrap_or(500))
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn cookies_list(app: AppHandle) -> Vec<cookies::SiteCookies> {
+    cookies::list(&app)
+}
+
+#[tauri::command]
+fn cookies_clear(app: AppHandle, site: Option<String>) -> Result<(), String> {
+    cookies::clear(&app, site.as_deref())
+}
+
+/// What to paste into Claude / Codex to use the MCP server.
+#[tauri::command]
+fn mcp_setup() -> serde_json::Value {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let toml_path = exe.replace('\\', "\\\\");
+    serde_json::json!({
+        "exe": exe,
+        "claudeCode": format!("claude mcp add downloader-hub --scope user -- \"{exe}\" --mcp"),
+        "codex": format!("[mcp_servers.downloader-hub]\ncommand = \"{toml_path}\"\nargs = [\"--mcp\"]"),
+        "claudeDesktop": serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": { "downloader-hub": { "command": exe, "args": ["--mcp"] } }
+        })).unwrap_or_default(),
+    })
 }
 
 #[tauri::command]
@@ -260,7 +295,12 @@ pub fn run() {
             tools_update,
             probe,
             start_download,
+            list_jobs,
             cancel_download,
+            list_library,
+            cookies_list,
+            cookies_clear,
+            mcp_setup,
             open_path,
             reveal_path,
             open_download_dir,
