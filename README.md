@@ -46,7 +46,7 @@ Debug builds don't touch the Windows startup entry (so `tauri dev` doesn't regis
 
 ## Release
 
-Push a tag: `git tag v0.1.0 && git push origin v0.1.0`. GitHub Actions builds the NSIS and MSI installers plus the extension zip into a draft release.
+`python tools/bump_version.py minor --tag`, write `docs/release-notes/v<version>.md`, then `python tools/release.py`: it checks, test-builds, and pushes the tag. GitHub Actions builds the NSIS and MSI installers plus the extension zip into a draft release with those notes. Details: [`docs/release.md`](docs/release.md).
 
 ## Notes
 

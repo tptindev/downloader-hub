@@ -1,0 +1,76 @@
+name: Release
+
+# Push a tag like v0.1.0 to build the Windows installers and the browser
+# extension and attach them to a draft GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Check versions and read release notes
+        id: notes
+        shell: pwsh
+        run: |
+          python tools/bump_version.py   # fails if the 4 version files disagree
+          if ($LASTEXITCODE) { exit 1 }
+          $version = (Get-Content app/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$version") {
+            Write-Error "Tag ${{ github.ref_name }} does not match version $version"; exit 1
+          }
+          $file = "docs/release-notes/v$version.md"
+          $notes = if (Test-Path $file) { Get-Content $file -Raw -Encoding utf8 } else { "" }
+          $delim = "EOF_$([guid]::NewGuid())"
+          "body<<$delim`n$notes`n$delim" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Tauri CLI
+        working-directory: app
+        run: npm ci || npm install
+
+      - name: Package browser extension
+        shell: pwsh
+        run: Compress-Archive -Path extension/* -DestinationPath downloader-hub-extension.zip -Force
+
+      - name: Build app and create release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', '__VERSION__') }}
+          releaseName: Downloader Hub ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}
+          releaseBody: |
+            ${{ steps.notes.outputs.body }}
+
+            ---
+            **Windows app:** download `Downloader Hub_*_x64-setup.exe` and run it. On first launch it fetches yt-dlp, ffmpeg and Deno (~150 MB).
+            **Browser extension (Chrome / Edge):** download `downloader-hub-extension.zip`, unzip it, open `chrome://extensions` or `edge://extensions`, turn on Developer mode, then *Load unpacked* and pick the folder.
+          releaseDraft: true
+          prerelease: false
+
+      - name: Attach extension zip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content app/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$version" }
+          gh release upload $tag downloader-hub-extension.zip --clobber
