@@ -106,3 +106,105 @@ mod tests {
         assert!(!is_stream_part("song.flac"));
     }
 }
+
+// ------------------------------------------------------------------ thumbnails & metadata
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct MediaMeta {
+    /// JPEG thumbnail in the app cache (served through the asset protocol).
+    pub thumb: Option<String>,
+    pub duration: Option<f64>,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::tools::CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
+/// Duration, codecs and a thumbnail for a media file, cached by path, size
+/// and modification time under `cache_dir`.
+pub fn meta(path: &Path, ffmpeg: Option<&Path>, cache_dir: &Path) -> Result<MediaMeta, String> {
+    let md = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !md.is_file() {
+        return Err("not a file".into());
+    }
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{:016x}", fnv(&format!("{}|{}|{}", path.to_string_lossy(), md.len(), mtime)));
+    let json_path = cache_dir.join(format!("{key}.json"));
+    if let Some(m) = std::fs::read_to_string(&json_path).ok().and_then(|t| serde_json::from_str::<MediaMeta>(&t).ok()) {
+        return Ok(m);
+    }
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let ffmpeg = ffmpeg.ok_or("ffmpeg is not installed")?;
+    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+
+    let mut m = MediaMeta::default();
+    let mut probed = false;
+    if ffprobe.exists() {
+        let mut cmd = std::process::Command::new(&ffprobe);
+        cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path);
+        no_window(&mut cmd);
+        if let Some(out) = cmd.output().ok().filter(|o| o.status.success()) {
+            probed = true;
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            m.duration = v["format"]["duration"].as_str().and_then(|d| d.parse().ok());
+            for s in v["streams"].as_array().into_iter().flatten() {
+                let codec = s["codec_name"].as_str().map(str::to_string);
+                match s["codec_type"].as_str() {
+                    // Embedded cover art is a "video" stream too; skip it.
+                    Some("video") if s["disposition"]["attached_pic"].as_i64() != Some(1) && m.vcodec.is_none() => {
+                        m.vcodec = codec;
+                        m.width = s["width"].as_u64().map(|x| x as u32);
+                        m.height = s["height"].as_u64().map(|x| x as u32);
+                    }
+                    Some("audio") if m.acodec.is_none() => m.acodec = codec,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Thumbnail: a frame a little way in, or the embedded cover for audio.
+    let thumb = cache_dir.join(format!("{key}.jpg"));
+    let at = m.duration.map(|d| (d * 0.1).min(5.0)).unwrap_or(1.0);
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-y"]);
+    if m.vcodec.is_some() {
+        cmd.args(["-ss", &format!("{at:.2}")]);
+    }
+    cmd.arg("-i")
+        .arg(path)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4"])
+        .arg(&thumb);
+    no_window(&mut cmd);
+    if cmd.output().map(|o| o.status.success()).unwrap_or(false) && thumb.exists() {
+        m.thumb = Some(thumb.to_string_lossy().into_owned());
+    }
+    // A failed probe (file still locked, say) is not cached, so it is tried again later.
+    if probed {
+        let _ = std::fs::write(&json_path, serde_json::to_string(&m).unwrap_or_default());
+    }
+    Ok(m)
+}

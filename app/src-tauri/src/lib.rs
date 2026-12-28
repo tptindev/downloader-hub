@@ -101,6 +101,7 @@ fn save_settings(app: AppHandle, new_settings: Settings) -> Result<Settings, Str
     apply_autostart(&app, s.autostart)?;
     settings::save(&app, &s)?;
     *app.state::<AppState>().settings.lock().unwrap() = s.clone();
+    allow_media_dirs(&app);
     Ok(s)
 }
 
@@ -157,6 +158,41 @@ async fn list_library(app: AppHandle, query: Option<String>, kind: Option<String
     })
     .await
     .unwrap_or_default()
+}
+
+fn thumbs_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.path().app_local_data_dir().unwrap_or_default().join("thumbs")
+}
+
+/// Lets the player load files from the download folder (and our thumbnails)
+/// through the asset protocol. Nothing else on disk is reachable.
+fn allow_media_dirs(app: &AppHandle) {
+    static ALLOWED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    let scope = app.asset_protocol_scope();
+    let dir = std::path::PathBuf::from(settings_of(app).download_dir);
+    // The old download folder stops being readable when the user picks another.
+    let mut prev = ALLOWED.lock().unwrap();
+    if let Some(old) = prev.take().filter(|old| !dir.starts_with(old) && !old.starts_with(&dir)) {
+        let _ = scope.forbid_directory(&old, true);
+    }
+    *prev = Some(dir.clone());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = scope.allow_directory(&dir, true);
+    let _ = scope.allow_directory(thumbs_dir(app), false);
+}
+
+#[tauri::command]
+async fn media_meta(app: AppHandle, path: String) -> Result<library::MediaMeta, String> {
+    let root = std::fs::canonicalize(settings_of(&app).download_dir).map_err(|e| e.to_string())?;
+    let p = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !p.starts_with(&root) {
+        return Err("outside the download folder".into());
+    }
+    let ffmpeg = tools::resolve(&app).ffmpeg;
+    let cache = thumbs_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || library::meta(&p, ffmpeg.as_deref(), &cache))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -298,6 +334,7 @@ pub fn run() {
             list_jobs,
             cancel_download,
             list_library,
+            media_meta,
             cookies_list,
             cookies_clear,
             mcp_setup,
@@ -323,6 +360,7 @@ pub fn run() {
             let minimized = s.start_minimized && std::env::args().any(|a| a == "--minimized");
             app.manage(AppState { settings: Mutex::new(s), external: Mutex::new(Vec::new()) });
 
+            allow_media_dirs(&handle);
             build_tray(app)?;
             bridge::start(handle.clone());
 

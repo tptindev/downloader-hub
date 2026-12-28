@@ -57,6 +57,7 @@ function showTab(name) {
   $$(".tab").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
   if (name === "history") renderHistory();
   if (name === "settings") refreshTools();
+  if (name === "library") window.library.load();
 }
 $$(".nav-item").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -294,6 +295,7 @@ function renderJobs() {
     let acts = "";
     if (running) acts = `<button class="ghost sm" data-act="cancel" data-id="${j.id}">${t("job.cancel")}</button>`;
     else if (j.status === "done") acts = `
+      <button class="ghost sm" data-act="play" data-id="${j.id}">${t("library.play")}</button>
       <button class="ghost sm" data-act="open" data-id="${j.id}">${t("job.open")}</button>
       <button class="ghost sm" data-act="folder" data-id="${j.id}">${t("job.folder")}</button>`;
     else acts = `
@@ -318,6 +320,7 @@ $("#jobs").addEventListener("click", (e) => {
   if (!j) return;
   switch (b.dataset.act) {
     case "cancel": invoke("cancel_download", { id: j.id }); break;
+    case "play": window.library.playPath(j.file); break;
     case "open": invoke("open_path", { path: j.file }).catch((err) => toast(String(err))); break;
     case "folder": invoke("reveal_path", { path: j.file }).catch((err) => toast(String(err))); break;
     case "retry": state.jobs.delete(j.id); startDownload(j); break;
@@ -355,6 +358,7 @@ listen("job", ({ payload: ev }) => {
     case "done":
       j.status = "done"; j.file = ev.file; j.files = ev.count;
       addHistory(j);
+      window.library.refreshIfOpen();
       if (state.settings?.notify && (document.hidden || !document.hasFocus())) {
         invoke("notify", { title: t("job.done"), body: j.title });
       }
@@ -383,6 +387,7 @@ function renderHistory() {
     <div class="h-item">
       <div class="title" title="${esc(h.title)}">${esc(h.title)}</div>
       <div class="acts">
+        <button class="ghost sm" data-hact="play" data-i="${idx}">${t("library.play")}</button>
         <button class="ghost sm" data-hact="open" data-i="${idx}">${t("job.open")}</button>
         <button class="ghost sm" data-hact="folder" data-i="${idx}">${t("job.folder")}</button>
         <button class="ghost sm" data-hact="again" data-i="${idx}" title="${esc(h.url)}">↻</button>
@@ -397,6 +402,7 @@ $("#historyList").addEventListener("click", (e) => {
   if (!b) return;
   const h = state.history[Number(b.dataset.i)];
   if (!h) return;
+  if (b.dataset.hact === "play") window.library.playPath(h.file);
   if (b.dataset.hact === "open") invoke("open_path", { path: h.file }).catch((err) => toast(String(err)));
   if (b.dataset.hact === "folder") invoke("reveal_path", { path: h.file }).catch((err) => toast(String(err)));
   if (b.dataset.hact === "again") { showTab("download"); $("#url").value = h.url; doProbe(h.url); }
