@@ -464,6 +464,17 @@ async function saveSettings(patch) {
 $$("[data-key]").forEach((el) =>
   el.addEventListener("change", () => saveSettings({ [el.dataset.key]: el.type === "checkbox" ? el.checked : el.value })),
 );
+$("#diagBtn").addEventListener("click", async () => {
+  const dir = await invoke("pick_folder");
+  if (!dir) return;
+  try {
+    const zip = await invoke("export_diagnostics", { destDir: dir });
+    toast(t("settings.diagnosticsDone"));
+    invoke("reveal_path", { path: zip }).catch(() => {});
+  } catch (e) {
+    toast(String(e));
+  }
+});
 $("#changeFolder").addEventListener("click", async () => {
   const dir = await invoke("pick_folder");
   if (dir) saveSettings({ download_dir: dir });
