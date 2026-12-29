@@ -97,7 +97,29 @@ pub fn list(root: &str, query: Option<&str>, kind: Option<&str>, limit: usize) -
 
 #[cfg(test)]
 mod tests {
-    use super::is_stream_part;
+    use super::{delete, is_stream_part};
+
+    #[test]
+    fn delete_only_inside_root() {
+        let base = std::env::temp_dir().join(format!("dlh-del-{}", std::process::id()));
+        let root = base.join("dl");
+        let cache = base.join("thumbs");
+        std::fs::create_dir_all(root.join("TikTok")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let inside = root.join("TikTok").join("a.mp4");
+        let outside = base.join("b.mp4");
+        let text = root.join("notes.txt");
+        for f in [&inside, &outside, &text] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let r = delete(&root, &[s(&inside), s(&outside), s(&text), s(&root.join("TikTok")), s(&root.join("gone.mp4"))], &cache);
+        assert_eq!(r.iter().map(|d| d.ok).collect::<Vec<_>>(), [true, false, false, false, false]);
+        assert!(!inside.exists());
+        assert!(outside.exists() && text.exists() && root.join("TikTok").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn parts() {
         assert!(is_stream_part("Big Buck Bunny [aqz] 1080p.f299.mp4"));
@@ -138,6 +160,54 @@ fn no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+/// Name of a file's cached metadata (`<key>.json`) and thumbnail (`<key>.jpg`).
+fn cache_key(path: &Path, md: &std::fs::Metadata) -> String {
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:016x}", fnv(&format!("{}|{}|{}", path.to_string_lossy(), md.len(), mtime)))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Deleted {
+    pub path: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Deletes files for good (not to the Recycle Bin), with their cached
+/// metadata and thumbnail. Only regular media files inside `root`; anything
+/// else is refused. One result per path, in order.
+pub fn delete(root: &Path, paths: &[String], cache_dir: &Path) -> Vec<Deleted> {
+    let root = std::fs::canonicalize(root).ok();
+    paths
+        .iter()
+        .map(|p| {
+            let result = (|| -> Result<(), String> {
+                let root = root.as_ref().ok_or("the download folder is missing")?;
+                let real = std::fs::canonicalize(p).map_err(|e| e.to_string())?;
+                if !real.starts_with(root) || real == *root {
+                    return Err("outside the download folder".into());
+                }
+                let md = std::fs::symlink_metadata(&real).map_err(|e| e.to_string())?;
+                let ext = real.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !md.is_file() || kind_of(ext).is_none() {
+                    return Err("not a media file".into());
+                }
+                let key = cache_key(&real, &md);
+                std::fs::remove_file(&real).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(cache_dir.join(format!("{key}.json")));
+                let _ = std::fs::remove_file(cache_dir.join(format!("{key}.jpg")));
+                Ok(())
+            })();
+            Deleted { path: p.clone(), ok: result.is_ok(), error: result.err() }
+        })
+        .collect()
+}
+
 /// Duration, codecs and a thumbnail for a media file, cached by path, size
 /// and modification time under `cache_dir`.
 pub fn meta(path: &Path, ffmpeg: Option<&Path>, cache_dir: &Path) -> Result<MediaMeta, String> {
@@ -145,13 +215,7 @@ pub fn meta(path: &Path, ffmpeg: Option<&Path>, cache_dir: &Path) -> Result<Medi
     if !md.is_file() {
         return Err("not a file".into());
     }
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key = format!("{:016x}", fnv(&format!("{}|{}|{}", path.to_string_lossy(), md.len(), mtime)));
+    let key = cache_key(path, &md);
     let json_path = cache_dir.join(format!("{key}.json"));
     if let Some(m) = std::fs::read_to_string(&json_path).ok().and_then(|t| serde_json::from_str::<MediaMeta>(&t).ok()) {
         return Ok(m);

@@ -195,6 +195,17 @@ async fn media_meta(app: AppHandle, path: String) -> Result<library::MediaMeta, 
         .map_err(|e| e.to_string())?
 }
 
+/// Library: deletes files for good (no Recycle Bin), only inside the
+/// download folder (checked in `library::delete`).
+#[tauri::command]
+async fn delete_media(app: AppHandle, paths: Vec<String>) -> Result<Vec<library::Deleted>, String> {
+    let root = std::path::PathBuf::from(settings_of(&app).download_dir);
+    let cache = thumbs_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || library::delete(&root, &paths, &cache))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn cookies_list(app: AppHandle) -> Vec<cookies::SiteCookies> {
     cookies::list(&app)
@@ -334,6 +345,7 @@ pub fn run() {
             list_jobs,
             cancel_download,
             list_library,
+            delete_media,
             media_meta,
             cookies_list,
             cookies_clear,

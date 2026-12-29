@@ -417,6 +417,16 @@ $("#clearHistory").addEventListener("click", () => {
   localStorage.setItem("dlh.history", "[]");
   renderHistory();
 });
+// Files deleted in the Library: their history entries go too.
+function forgetFiles(paths) {
+  const norm = (p) => String(p || "").replace(/\//g, "\\").toLowerCase();
+  const gone = new Set(paths.map(norm));
+  const before = state.history.length;
+  state.history = state.history.filter((h) => !gone.has(norm(h.file)));
+  if (state.history.length === before) return;
+  localStorage.setItem("dlh.history", JSON.stringify(state.history));
+  renderHistory();
+}
 $("#openFolderBtn").addEventListener("click", () => invoke("open_download_dir").catch((err) => toast(String(err))));
 
 // ------------------------------------------------------------------ settings

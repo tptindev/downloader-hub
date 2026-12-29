@@ -283,7 +283,7 @@ select:focus { border-color: var(--accent); }
 .seg button.active { background: var(--grad); border-color: transparent; color: #fff; }
 
 .lib-table { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
-.lib-head, .lib-row { display: grid; grid-template-columns: minmax(0, 1fr) 72px 84px 124px; align-items: center; gap: 12px; padding: 0 14px; }
+.lib-head, .lib-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) 72px 84px 124px; align-items: center; gap: 12px; padding: 0 14px; }
 .lib-head { color: var(--muted); font-size: 12px; font-weight: 600; padding-top: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .lib-row { padding-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); cursor: pointer; position: relative; font-size: 13px; }
 .lib-row:last-child { border-bottom: 0; }
@@ -306,5 +306,39 @@ select:focus { border-color: var(--accent); }
 .lib-row .acts .ghost { white-space: nowrap; }
 .lib-row:hover .acts, .lib-row:focus-within .acts { opacity: 1; pointer-events: auto; }
 .lib-table .empty { padding: 40px 0; }
+
+/* Selecting files to delete them (Library). */
+.chk { display: inline-grid; place-items: center; width: 20px; height: 20px; cursor: pointer; position: relative; }
+.chk input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.chk span { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--line-2); background: var(--bg-2); display: grid; place-items: center; }
+.chk input:checked + span { background: var(--accent); border-color: var(--accent); }
+.chk input:checked + span::after { content: ""; width: 9px; height: 5px; border: 2px solid #fff; border-top: 0; border-right: 0; transform: translateY(-1px) rotate(-45deg); }
+.chk input:indeterminate + span { background: var(--accent); border-color: var(--accent); }
+.chk input:indeterminate + span::after { content: ""; width: 9px; height: 2px; background: #fff; border-radius: 1px; }
+.chk input:focus-visible + span { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.lib-row .chk { opacity: 0; transition: opacity .12s; }
+.lib-row:hover .chk, .lib-row:focus-within .chk, .lib-row.sel .chk, .lib-list.selecting .chk { opacity: 1; }
+.lib-row.sel { background: rgba(139,108,255,.08); }
+.sel-bar { min-height: 38px; }
+.sel-bar strong { font-size: 15px; }
+.sel-bar .sep { width: 1px; height: 22px; background: var(--line-2); }
+.sel-bar .push { margin-left: auto; }
+.link-btn { color: var(--text); font-weight: 600; padding: 6px 4px; }
+.link-btn:hover { color: var(--accent); }
+.ghost.outline { border-color: rgba(255,93,115,.55); background: transparent; }
+.ghost.outline:hover:not(:disabled) { background: rgba(255,93,115,.1); }
+.ghost.icon { padding: 5px 7px; }
+.danger-solid { display: inline-flex; align-items: center; gap: 8px; border-radius: 11px; padding: 9px 16px; font-weight: 600; background: var(--err); color: #fff; }
+.danger-solid:hover:not(:disabled) { filter: brightness(1.08); }
+.danger-solid:disabled, .ghost:disabled { opacity: .6; cursor: default; }
+.sel-bar svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.modal { position: fixed; inset: 0; background: rgba(5,6,10,.6); display: grid; place-items: center; z-index: 50; }
+.modal-card { width: min(440px, calc(100vw - 48px)); background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 20px 22px; box-shadow: 0 20px 60px -20px rgba(0,0,0,.8); }
+.modal-card h3 { margin: 0 0 12px; font-size: 18px; }
+.modal-card .muted { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 12px 0 18px; }
+.del-list { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow: auto; display: grid; gap: 6px; }
+.del-list li { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 18px; position: relative; }
+.del-list li::before { content: ""; position: absolute; left: 4px; top: 7px; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.modal-acts { display: flex; justify-content: flex-end; gap: 10px; }
 
 .now .row-actions { flex-wrap: nowrap; flex: none; }
