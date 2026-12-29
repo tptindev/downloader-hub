@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Downloader Hub",
   "short_name": "Downloader Hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "One-click download from TikTok and Douyin (no watermark), YouTube, Bilibili, Kuaishou and 1000+ sites. Sends links to the Downloader Hub app.",
   "icons": {
     "16": "icons/16x16.png",
