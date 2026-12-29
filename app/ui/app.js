@@ -148,7 +148,10 @@ async function doProbe(url) {
     state.probe = info;
     renderProbe();
   } catch (e) {
-    $("#probeError").textContent = String(e);
+    const msg = String(e);
+    const code = await invoke("error_code", { text: msg }).catch(() => "unknown");
+    $("#probeError").textContent = errorText(code, msg);
+    $("#probeError").title = msg;
     $("#probeError").classList.remove("hidden");
   } finally {
     btn.disabled = !state.tools?.ready;
@@ -263,7 +266,7 @@ function adoptJob(job) {
     site: siteOf(job.url), status, percent: job.percent, speed: job.speed, eta: job.eta,
     downloaded: job.downloaded, total: job.total, stream: job.stream, index: job.index, count: job.count,
     file: job.file, files: (job.files || []).length, message: job.error, source: job.source, started: job.created * 1000,
-    waiting: job.waiting, attempt: job.attempt, retryAt: job.retry_at,
+    waiting: job.waiting, attempt: job.attempt, retryAt: job.retry_at, code: job.error_code,
   });
 }
 
@@ -280,6 +283,7 @@ function syncQueue(j, job) {
 function jobStatusText(j) {
   switch (j.status) {
     case "queued": {
+      if (j.updating) return t("job.updating");
       if (!j.waiting) return t("job.queued");
       if (j.attempt > 1) {
         const left = j.retryAt ? Math.max(0, Math.round(j.retryAt - Date.now() / 1000)) : 0;
@@ -305,9 +309,16 @@ function jobStatusText(j) {
     case "error":
       // Shop video saved as audio only (exact text from downloader.rs).
       if (/^TikTok shop video:/.test(j.message || "")) return t("job.tiktokShop");
-      return `${t("job.failed")}: ${j.message || ""}`;
+      return `${t("job.failed")}: ${errorText(j.code, j.message)}`;
   }
   return "";
+}
+
+// Plain-words explanation of an error code (errors.rs); the raw message when
+// there is none.
+function errorText(code, message) {
+  const key = `err.${code}`;
+  return code && code !== "unknown" && t(key) !== key ? t(key) : message || "";
 }
 
 const MAX_RETRIES = 3;
@@ -335,6 +346,7 @@ function renderJobs() {
       <button class="ghost sm" data-act="open" data-id="${j.id}">${t("job.open")}</button>
       <button class="ghost sm" data-act="folder" data-id="${j.id}">${t("job.folder")}</button>`;
     else acts = `
+      ${j.status === "error" && j.message && errorText(j.code, j.message) !== j.message ? `<button class="ghost sm" data-act="details" data-id="${j.id}">${t("job.details")}</button>` : ""}
       <button class="ghost sm" data-act="retry" data-id="${j.id}">${t("job.retry")}</button>
       <button class="ghost sm" data-act="remove" data-id="${j.id}">${t("job.remove")}</button>`;
     return `
@@ -344,6 +356,7 @@ function renderJobs() {
           <div class="sub"><b>${esc(qualityLabel(j.quality))}</b> · ${esc(j.site)} · <span class="${j.status === "done" ? "st-ok" : ""}">${esc(jobStatusText(j))}</span></div>
         </div>
         <div class="acts">${acts}</div>
+        ${j.showDetail ? `<pre class="mono err-detail">${esc(j.message)}</pre>` : ""}
         ${running || j.status === "done" ? `<div class="bar ${indet ? "indeterminate" : ""}"><i style="width:${width}%"></i></div>` : ""}
       </div>`;
   }).join("");
@@ -357,6 +370,7 @@ $("#jobs").addEventListener("click", (e) => {
   switch (b.dataset.act) {
     case "cancel": invoke("cancel_download", { id: j.id }); break;
     case "play": window.library.playPath(j.file); break;
+    case "details": j.showDetail = !j.showDetail; renderJobs(); break;
     case "open": invoke("open_path", { path: j.file }).catch((err) => toast(String(err))); break;
     case "folder": invoke("reveal_path", { path: j.file }).catch((err) => toast(String(err))); break;
     case "retry": state.jobs.delete(j.id); invoke("forget_jobs", { ids: [j.id] }); startDownload(j); break;
@@ -383,8 +397,9 @@ listen("job", ({ payload: ev }) => {
   if (!j) return;
   switch (ev.kind) {
     case "queued": j.waiting = false; break;
-    case "begin": syncQueue(j, ev.job); break;
-    case "retry": syncQueue(j, ev.job); break;
+    case "begin": syncQueue(j, ev.job); j.updating = false; break;
+    case "retry": syncQueue(j, ev.job); j.updating = false; break;
+    case "updating": j.status = "queued"; j.updating = true; break;
     case "start":
       if (ev.title && !j.playlist) j.title = ev.title;
       j.index = ev.index; j.count = ev.count;
@@ -404,7 +419,7 @@ listen("job", ({ payload: ev }) => {
       }
       break;
     case "cancelled": j.status = "cancelled"; j.waiting = false; break;
-    case "error": j.status = "error"; j.message = ev.message; break;
+    case "error": j.status = "error"; j.message = ev.message; j.code = ev.job?.error_code; j.updating = false; break;
   }
   scheduleRender();
 });

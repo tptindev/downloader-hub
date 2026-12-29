@@ -147,6 +147,9 @@ fn fmt_job(j: &Value) -> String {
     }
     if !s("error").is_empty() {
         out.push_str(&format!("\n  error: {}", s("error")));
+        if !s("error_code").is_empty() {
+            out.push_str(&format!(" (code: {})", s("error_code")));
+        }
     }
     out.push_str(&format!("\n  url: {}", s("url")));
     out

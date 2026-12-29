@@ -1,6 +1,7 @@
 mod bridge;
 mod cookies;
 mod downloader;
+mod errors;
 mod library;
 mod logging;
 pub mod mcp;
@@ -146,6 +147,12 @@ fn start_download(app: AppHandle, id: Option<String>, url: String, quality: Stri
 #[tauri::command]
 fn list_jobs(app: AppHandle) -> Vec<downloader::Job> {
     downloader::list_jobs(&app)
+}
+
+/// Kind of an error message (probe errors in the UI), see `errors.rs`.
+#[tauri::command]
+fn error_code(text: String) -> &'static str {
+    errors::classify(&text)
 }
 
 #[tauri::command]
@@ -353,6 +360,7 @@ pub fn run() {
             list_jobs,
             cancel_download,
             forget_jobs,
+            error_code,
             list_library,
             delete_media,
             media_meta,
@@ -408,7 +416,16 @@ pub fn run() {
 
             // Install missing tools, then update yt-dlp at most once a day.
             tauri::async_runtime::spawn(async move {
-                let ready = tools::ensure(&handle).await.is_ok();
+                let ready = match tools::ensure(&handle).await {
+                    Ok(st) => {
+                        logging::info(format!("tools ready={} yt-dlp={}", st.ready, st.ytdlp_version.as_deref().unwrap_or("-")));
+                        true
+                    }
+                    Err(e) => {
+                        logging::warn(format!("tool setup failed: {e}"));
+                        false
+                    }
+                };
                 // Restored downloads start once yt-dlp is there.
                 downloader::pump(&handle);
                 if !ready {
@@ -416,7 +433,10 @@ pub fn run() {
                 }
                 let s = settings_of(&handle);
                 if s.auto_update && now_secs().saturating_sub(s.last_update_check) > 24 * 3600 {
-                    let _ = tools::update_ytdlp(&handle).await;
+                    match tools::update_ytdlp(&handle).await {
+                        Ok(m) => logging::info(format!("daily yt-dlp update: {m}")),
+                        Err(e) => logging::warn(format!("daily yt-dlp update failed: {e}")),
+                    }
                     let mut s = settings_of(&handle);
                     s.last_update_check = now_secs();
                     let _ = settings::save(&handle, &s);

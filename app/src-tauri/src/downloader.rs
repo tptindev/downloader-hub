@@ -51,6 +51,10 @@ pub struct Job {
     pub attempt: u32,
     /// Unix seconds when a retry may start.
     pub retry_at: Option<u64>,
+    /// Kind of failure (`errors::classify`), for the UI and MCP to explain.
+    pub error_code: Option<String>,
+    /// yt-dlp was updated for this job after a "site changed" error.
+    pub updated: bool,
 }
 
 impl Job {
@@ -69,6 +73,8 @@ pub struct JobsInner {
     active: HashSet<String>,
     /// Cancel asked while a job had a slot but no process yet.
     cancel_asked: HashSet<String>,
+    /// yt-dlp is being replaced: no job may start until it is done.
+    updating: bool,
 }
 
 #[derive(Default)]
@@ -144,7 +150,7 @@ pub fn pump(app: &AppHandle) {
     let picked: Vec<Job> = {
         let state = app.state::<Jobs>();
         let mut inner = state.0.lock().unwrap();
-        let free = max.saturating_sub(inner.active.len());
+        let free = if inner.updating { 0 } else { max.saturating_sub(inner.active.len()) };
         let ids: Vec<String> = inner
             .list
             .iter()
@@ -166,6 +172,7 @@ pub fn pump(app: &AppHandle) {
         picked
     };
     for job in picked {
+        crate::logging::info(format!("job {} start attempt={} quality={} source={} url={}", job.id, job.attempt, job.quality, job.source, job.url));
         let _ = app.emit("job", JobEvent { id: job.id.clone(), kind: "begin".into(), job: Some(job.clone()), ..Default::default() });
         let app2 = app.clone();
         tauri::async_runtime::spawn(run(app2, job.id));
@@ -191,6 +198,19 @@ async fn run(app: AppHandle, id: String) {
     if cancel_asked && ev.kind == "error" {
         ev = JobEvent { id: id.clone(), kind: "cancelled".into(), ..Default::default() };
     }
+    if ev.kind == "error" {
+        let code = crate::errors::classify(ev.message.as_deref().unwrap_or(""));
+        crate::logging::warn(format!("job {id} error attempt={attempt} code={code}: {}", ev.message.as_deref().unwrap_or("")));
+        // The site changed: a newer yt-dlp usually reads it again. Update
+        // (when nothing else is downloading) and run the job once more.
+        if crate::errors::fixable_by_update(code) && update_for(&app, &id).await {
+            crate::logging::info(format!("job {id} requeued after yt-dlp update"));
+            pump(&app);
+            return;
+        }
+    } else {
+        crate::logging::info(format!("job {id} {}", ev.kind));
+    }
     if ev.kind == "error" && finish.retryable && attempt < MAX_ATTEMPTS {
         // Keep the work folder and .part files: the retry continues them.
         let delay = RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)];
@@ -203,6 +223,7 @@ async fn run(app: AppHandle, id: String) {
                 j.attempt = attempt + 1;
                 j.retry_at = Some(now() + delay);
                 j.error = ev.message.clone();
+                j.error_code = Some(crate::errors::classify(ev.message.as_deref().unwrap_or("")).to_string());
                 j.percent = None;
                 j.speed = None;
                 j.eta = None;
@@ -225,6 +246,89 @@ async fn run(app: AppHandle, id: String) {
     pump(&app);
 }
 
+/// Unix seconds of the last update made because of a "site changed" error.
+static LAST_FIX_UPDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const FIX_UPDATE_EVERY: u64 = 6 * 3600;
+
+/// Updates yt-dlp for a job that failed with an extractor error, at most once
+/// per job and once every 6 hours, and only while no other job runs (the
+/// update replaces files a running yt-dlp holds). Requeues the job on success.
+async fn update_for(app: &AppHandle, id: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    if now().saturating_sub(LAST_FIX_UPDATE.load(Ordering::Relaxed)) < FIX_UPDATE_EVERY {
+        return false;
+    }
+    {
+        // Checked and claimed under one lock: while `updating` is set, pump
+        // starts nothing, and the job keeps its slot so Cancel still reaches it.
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        let fresh = inner.list.iter().any(|j| j.id == id && !j.updated);
+        if !fresh || inner.updating || !inner.active.is_empty() || !inner.procs.is_empty() {
+            return false;
+        }
+        inner.updating = true;
+        inner.active.insert(id.to_string());
+    }
+    let _ = app.emit("job", JobEvent { id: id.to_string(), kind: "updating".into(), ..Default::default() });
+    let result = tools::update_ytdlp(app).await;
+    let cancelled = {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        inner.updating = false;
+        inner.active.remove(id);
+        inner.cancel_asked.remove(id)
+    };
+    if result.is_ok() {
+        LAST_FIX_UPDATE.store(now(), Ordering::Relaxed);
+    }
+    if cancelled {
+        let job = {
+            let state = app.state::<Jobs>();
+            let mut inner = state.0.lock().unwrap();
+            inner.list.iter_mut().find(|j| j.id == id).map(|j| {
+                j.status = "cancelled".into();
+                j.waiting = false;
+                j.finished = Some(now());
+                j.clone()
+            })
+        };
+        crate::logging::info(format!("job {id} cancelled during yt-dlp update"));
+        let _ = app.emit("job", JobEvent { id: id.to_string(), kind: "cancelled".into(), job, ..Default::default() });
+        save_jobs(app);
+        return true;
+    }
+    match result {
+        // Only a real new version is worth running the job again.
+        Ok(msg) if msg.starts_with("Updated") => {
+            crate::logging::info(format!("yt-dlp update for job {id}: {msg}"));
+        }
+        Ok(msg) => {
+            crate::logging::info(format!("yt-dlp update for job {id}: {msg}"));
+            return false;
+        }
+        // A failed check (GitHub limit, offline) may be tried again on the next error.
+        Err(e) => {
+            crate::logging::warn(format!("yt-dlp update for job {id} failed: {e}"));
+            return false;
+        }
+    }
+    let job = {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        inner.list.iter_mut().find(|j| j.id == id).map(|j| {
+            j.status = "queued".into();
+            j.waiting = true;
+            j.updated = true;
+            j.retry_at = None;
+            j.clone()
+        })
+    };
+    let _ = app.emit("job", JobEvent { id: id.to_string(), kind: "retry".into(), job, ..Default::default() });
+    save_jobs(app);
+    true
+}
+
 /// How a download attempt ended.
 struct Finish {
     ev: JobEvent,
@@ -241,6 +345,7 @@ pub fn retryable(stderr: &str) -> bool {
         "unsupported url",
         "private video",
         "video unavailable",
+        "this video is unavailable",
         "has been removed",
         "this video is not available",
         "sign in to confirm your age",
@@ -577,6 +682,8 @@ fn emit(app: &AppHandle, mut ev: JobEvent) {
                     j.waiting = false;
                     // A retry that worked leaves no error behind.
                     j.error = if ev.kind == "error" { ev.message.clone() } else { None };
+                    j.error_code = (ev.kind == "error")
+                        .then(|| crate::errors::classify(ev.message.as_deref().unwrap_or("")).to_string());
                     if ev.file.is_some() {
                         j.file = ev.file.clone();
                     }

@@ -162,6 +162,7 @@ main::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 10px; 
 .job.done { border-color: rgba(61,220,151,.3); }
 .job.error { border-color: rgba(255,93,115,.35); }
 .job.error .sub { color: #ffb3be; white-space: normal; }
+.job .err-detail { grid-column: 1 / -1; margin: 0; padding: 8px 10px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 11px; white-space: pre-wrap; max-height: 140px; overflow: auto; }
 .st-ok { color: var(--ok); }
 .empty { text-align: center; color: var(--dim); padding: 34px 0; }
 .empty svg { width: 34px; height: 34px; opacity: .5; }

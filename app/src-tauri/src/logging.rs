@@ -214,7 +214,30 @@ fn hide_home(text: &str, home: Option<&str>) -> String {
         return text.to_string();
     };
     let hidden = redact_user(home, Some(home));
-    text.replace(home, &hidden).replace(&home.replace('\\', "\\\\"), &hidden.replace('\\', "\\\\"))
+    // Windows paths ignore case and take either slash; match all spellings.
+    let forms = [home.to_string(), home.replace('\\', "\\\\"), home.replace('\\', "/")];
+    let mut out = text.to_string();
+    for (form, with) in forms.iter().zip([hidden.clone(), hidden.replace('\\', "\\\\"), hidden.replace('\\', "/")]) {
+        out = replace_ignore_case(&out, form, &with);
+    }
+    out
+}
+
+/// ASCII case-insensitive replace (profile paths are compared that way).
+fn replace_ignore_case(text: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return text.to_string();
+    }
+    let (lower, needle) = (text.to_ascii_lowercase(), from.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in lower.match_indices(&needle) {
+        out.push_str(&text[last..i]);
+        out.push_str(to);
+        last = i + from.len();
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 #[tauri::command]
@@ -307,7 +330,8 @@ fn export_to(
                             format!("logs/{}", entry.file_name().to_string_lossy()),
                             options,
                         )?;
-                        zip.write_all(redact(&fs::read_to_string(entry.path())?).as_bytes())?;
+                        // yt-dlp errors quote paths under the profile folder.
+                        zip.write_all(redact(&hide_home(&fs::read_to_string(entry.path())?, home)).as_bytes())?;
                     }
                 }
             }
@@ -450,7 +474,7 @@ pub(crate) mod tests {
         fs::create_dir(&logs).unwrap();
         fs::write(
             logs.join("app.log"),
-            "https://site/?token=secret\nCookie: secret",
+            "https://site/?token=secret\nCookie: secret\nERROR: unable to open for writing: C:\\Users\\Alice\\Downloads\\x.part\nc:/users/alice/x",
         )
         .unwrap();
         fs::create_dir(dir.0.join("cookies")).unwrap();
