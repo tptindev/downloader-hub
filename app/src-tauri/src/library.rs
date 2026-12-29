@@ -96,88 +96,6 @@ pub fn list(root: &str, query: Option<&str>, kind: Option<&str>, limit: usize) -
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{delete, is_stream_part, kind_of, list};
-    use crate::tests::TempDir;
-
-    #[test]
-    fn media_extensions_are_case_insensitive() {
-        for (extensions, kind) in [
-            (&["mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts"][..], "video"),
-            (&["mp3", "m4a", "aac", "opus", "ogg", "flac", "wav", "weba"][..], "audio"),
-            (&["jpg", "jpeg", "png", "webp", "gif"][..], "image"),
-        ] {
-            for ext in extensions {
-                assert_eq!(kind_of(ext), Some(kind));
-                assert_eq!(kind_of(&ext.to_ascii_uppercase()), Some(kind));
-            }
-        }
-        for ext in ["", "txt", "exe", "part", ".mp4"] {
-            assert_eq!(kind_of(ext), None);
-        }
-    }
-
-    #[test]
-    fn library_filters_name_folder_kind_and_skips_work_files() {
-        let temp = TempDir::new();
-        for name in ["Travel/Beach.MP4", "Travel/Theme.mp3", "Other/Beach.jpg", ".dlh-work-one/hidden.mp4", "Travel/.dlh-work-two/hidden.mp3", "Travel/a.temp.mp4", "Travel/a.f299.mp4", "Travel/a.mp4.part", "notes.txt"] {
-            let p = temp.0.join(name);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, b"test").unwrap();
-        }
-        let root = temp.0.to_str().unwrap();
-        let names = |query, kind| {
-            let mut names: Vec<_> = list(root, query, kind, 100).into_iter().map(|f| f.name).collect();
-            names.sort();
-            names
-        };
-        assert_eq!(names(None, None), ["Beach.MP4", "Beach.jpg", "Theme.mp3"]);
-        assert_eq!(names(Some("bEaCh"), Some("all")), ["Beach.MP4", "Beach.jpg"]);
-        assert_eq!(names(Some("tRaVeL"), None), ["Beach.MP4", "Theme.mp3"]);
-        assert_eq!(names(Some("travel"), Some("audio")), ["Theme.mp3"]);
-        assert_eq!(names(None, Some("video")), ["Beach.MP4"]);
-        assert_eq!(names(None, Some("image")), ["Beach.jpg"]);
-        assert!(names(Some("missing"), None).is_empty());
-        assert!(names(Some("travel"), Some("image")).is_empty());
-        assert_eq!(names(Some(""), None).len(), 3);
-        assert_eq!(list(root, None, None, 1).len(), 1);
-        assert!(list(root, None, None, 0).is_empty());
-    }
-
-
-    #[test]
-    fn delete_only_inside_root() {
-        let temp = TempDir::new();
-        let base = &temp.0;
-        let root = base.join("dl");
-        let cache = base.join("thumbs");
-        std::fs::create_dir_all(root.join("TikTok")).unwrap();
-        std::fs::create_dir_all(&cache).unwrap();
-        let inside = root.join("TikTok").join("a.mp4");
-        let outside = base.join("b.mp4");
-        let text = root.join("notes.txt");
-        let media_dir = root.join("album.mp4");
-        std::fs::create_dir(&media_dir).unwrap();
-        for f in [&inside, &outside, &text] {
-            std::fs::write(f, b"x").unwrap();
-        }
-        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        let r = delete(&root, &[s(&inside), s(&outside), s(&text), s(&root.join("TikTok")), s(&root.join("gone.mp4")), s(&media_dir), s(&root)], &cache);
-        assert_eq!(r.iter().map(|d| d.ok).collect::<Vec<_>>(), [true, false, false, false, false, false, false]);
-        assert!(media_dir.is_dir());
-        assert!(!inside.exists());
-        assert!(outside.exists() && text.exists() && root.join("TikTok").is_dir());
-    }
-
-    #[test]
-    fn parts() {
-        assert!(is_stream_part("Big Buck Bunny [aqz] 1080p.f299.mp4"));
-        assert!(is_stream_part("x.f140.m4a"));
-        assert!(!is_stream_part("Me at the zoo [jNQXAC9IVRw].mp3"));
-        assert!(!is_stream_part("song.flac"));
-    }
-}
 
 // ------------------------------------------------------------------ thumbnails & metadata
 
@@ -321,4 +239,87 @@ pub fn meta(path: &Path, ffmpeg: Option<&Path>, cache_dir: &Path) -> Result<Medi
         let _ = std::fs::write(&json_path, serde_json::to_string(&m).unwrap_or_default());
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{delete, is_stream_part, kind_of, list};
+    use crate::tests::TempDir;
+
+    #[test]
+    fn media_extensions_are_case_insensitive() {
+        for (extensions, kind) in [
+            (&["mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts"][..], "video"),
+            (&["mp3", "m4a", "aac", "opus", "ogg", "flac", "wav", "weba"][..], "audio"),
+            (&["jpg", "jpeg", "png", "webp", "gif"][..], "image"),
+        ] {
+            for ext in extensions {
+                assert_eq!(kind_of(ext), Some(kind));
+                assert_eq!(kind_of(&ext.to_ascii_uppercase()), Some(kind));
+            }
+        }
+        for ext in ["", "txt", "exe", "part", ".mp4"] {
+            assert_eq!(kind_of(ext), None);
+        }
+    }
+
+    #[test]
+    fn library_filters_name_folder_kind_and_skips_work_files() {
+        let temp = TempDir::new();
+        for name in ["Travel/Beach.MP4", "Travel/Theme.mp3", "Other/Beach.jpg", ".dlh-work-one/hidden.mp4", "Travel/.dlh-work-two/hidden.mp3", "Travel/a.temp.mp4", "Travel/a.f299.mp4", "Travel/a.mp4.part", "notes.txt"] {
+            let p = temp.0.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"test").unwrap();
+        }
+        let root = temp.0.to_str().unwrap();
+        let names = |query, kind| {
+            let mut names: Vec<_> = list(root, query, kind, 100).into_iter().map(|f| f.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(None, None), ["Beach.MP4", "Beach.jpg", "Theme.mp3"]);
+        assert_eq!(names(Some("bEaCh"), Some("all")), ["Beach.MP4", "Beach.jpg"]);
+        assert_eq!(names(Some("tRaVeL"), None), ["Beach.MP4", "Theme.mp3"]);
+        assert_eq!(names(Some("travel"), Some("audio")), ["Theme.mp3"]);
+        assert_eq!(names(None, Some("video")), ["Beach.MP4"]);
+        assert_eq!(names(None, Some("image")), ["Beach.jpg"]);
+        assert!(names(Some("missing"), None).is_empty());
+        assert!(names(Some("travel"), Some("image")).is_empty());
+        assert_eq!(names(Some(""), None).len(), 3);
+        assert_eq!(list(root, None, None, 1).len(), 1);
+        assert!(list(root, None, None, 0).is_empty());
+    }
+
+
+    #[test]
+    fn delete_only_inside_root() {
+        let temp = TempDir::new();
+        let base = &temp.0;
+        let root = base.join("dl");
+        let cache = base.join("thumbs");
+        std::fs::create_dir_all(root.join("TikTok")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let inside = root.join("TikTok").join("a.mp4");
+        let outside = base.join("b.mp4");
+        let text = root.join("notes.txt");
+        let media_dir = root.join("album.mp4");
+        std::fs::create_dir(&media_dir).unwrap();
+        for f in [&inside, &outside, &text] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let r = delete(&root, &[s(&inside), s(&outside), s(&text), s(&root.join("TikTok")), s(&root.join("gone.mp4")), s(&media_dir), s(&root)], &cache);
+        assert_eq!(r.iter().map(|d| d.ok).collect::<Vec<_>>(), [true, false, false, false, false, false, false]);
+        assert!(media_dir.is_dir());
+        assert!(!inside.exists());
+        assert!(outside.exists() && text.exists() && root.join("TikTok").is_dir());
+    }
+
+    #[test]
+    fn parts() {
+        assert!(is_stream_part("Big Buck Bunny [aqz] 1080p.f299.mp4"));
+        assert!(is_stream_part("x.f140.m4a"));
+        assert!(!is_stream_part("Me at the zoo [jNQXAC9IVRw].mp3"));
+        assert!(!is_stream_part("song.flac"));
+    }
 }
