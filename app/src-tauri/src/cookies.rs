@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct BrowserCookie {
     pub domain: String,
     pub name: String,
@@ -127,129 +127,6 @@ pub fn file_for_url(app: &AppHandle, url: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-// ------------------------------------------------------------ TikTok shop media
-//
-// TikTok shop videos (with a cart) have no video link in their web data, so
-// yt-dlp finds only the audio. The extension sends the MP4 links its player
-// loaded, with tiktok.com cookies (those links answer 403 without them). They
-// are kept per video id for an hour in `hints/tiktok.json`; the dlh plugin
-// reads that file (path in DLH_TIKTOK_HINTS) and adds the link whose length
-// matches the video, only when TikTok gave no video format.
-
-const HINT_TTL: u64 = 3600;
-/// Visitor cookies the played links check (`tk=tt_chain_token`); login cookies are never kept.
-const MEDIA_COOKIES: &[&str] = &["tt_chain_token", "ttwid", "msToken"];
-const MAX_HINTS: usize = 30;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MediaHint {
-    urls: Vec<String>,
-    cookies: Vec<BrowserCookie>,
-    at: u64,
-}
-
-/// TikTok video id of a page link (`/@user/video/123`, `/video/123`, `/v/123`).
-pub fn tiktok_id(url: &str) -> Option<String> {
-    let u = url::Url::parse(url).ok()?;
-    let host = u.host_str()?.to_ascii_lowercase();
-    if host != "tiktok.com" && !host.ends_with(".tiktok.com") {
-        return None;
-    }
-    let mut segs = u.path_segments()?;
-    while let Some(s) = segs.next() {
-        if s == "video" || s == "v" {
-            let id = segs.next()?;
-            return (!id.is_empty() && id.len() < 32 && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string());
-        }
-    }
-    None
-}
-
-/// Only TikTok's own media hosts, over https.
-fn media_url_ok(s: &str) -> bool {
-    let Ok(u) = url::Url::parse(s) else { return false };
-    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    u.scheme() == "https"
-        && u.port().is_none()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && s.len() <= 4096
-        && ["tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com"]
-            .iter()
-            .any(|d| host.ends_with(&format!(".{d}")))
-}
-
-fn hints_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("hints")
-        .join("tiktok.json")
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn load_hints(path: &std::path::Path) -> std::collections::BTreeMap<String, MediaHint> {
-    let mut m: std::collections::BTreeMap<String, MediaHint> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    let t = now();
-    m.retain(|_, h| t.saturating_sub(h.at) < HINT_TTL);
-    m
-}
-
-/// Keeps the played MP4 links of the TikTok video at `page_url`.
-/// Returns false when the link is not a TikTok video or no link is usable.
-pub fn save_tiktok_media(app: &AppHandle, page_url: &str, urls: &[String], cookies: &[BrowserCookie]) -> Result<bool, String> {
-    let Some(id) = tiktok_id(page_url) else { return Ok(false) };
-    let urls: Vec<String> = urls.iter().filter(|u| media_url_ok(u)).take(12).cloned().collect();
-    if urls.is_empty() {
-        return Ok(false);
-    }
-    let cookies: Vec<BrowserCookie> = cookies
-        .iter()
-        .filter(|c| site_of(&c.domain) == "tiktok.com" && MEDIA_COOKIES.contains(&c.name.as_str()))
-        .cloned()
-        .collect();
-    let path = hints_path(app);
-    let mut m = load_hints(&path);
-    m.insert(id, MediaHint { urls, cookies, at: now() });
-    while m.len() > MAX_HINTS {
-        let oldest = m.iter().min_by_key(|(_, h)| h.at).map(|(k, _)| k.clone());
-        match oldest {
-            Some(k) => m.remove(&k),
-            None => break,
-        };
-    }
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serde_json::to_string(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-/// The hints file, if it holds a fresh entry (passed to yt-dlp for the plugin).
-/// Expired entries, and their cookies, are dropped from disk here.
-pub fn tiktok_hints_file(app: &AppHandle) -> Option<PathBuf> {
-    let path = hints_path(app);
-    let text = std::fs::read_to_string(&path).ok()?;
-    let fresh = load_hints(&path);
-    if fresh.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
-    if let Ok(t) = serde_json::to_string(&fresh) {
-        if t != text {
-            let _ = std::fs::write(&path, t);
-        }
-    }
-    Some(path)
-}
-
 pub fn list(app: &AppHandle) -> Vec<SiteCookies> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir(app)) {
@@ -294,38 +171,12 @@ pub fn clear(app: &AppHandle, site: Option<&str>) -> Result<(), String> {
             }
         }
     }
-    // The shop-video links carry tiktok.com cookies too.
-    if site.is_none_or(|s| s == "tiktok.com") {
-        let _ = std::fs::remove_file(hints_path(app));
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{media_url_ok, site_of, tiktok_id};
-
-    #[test]
-    fn tiktok_ids() {
-        assert_eq!(tiktok_id("https://www.tiktok.com/@a.b/video/7720611888652111124?_r=1").as_deref(), Some("7720611888652111124"));
-        assert_eq!(tiktok_id("https://m.tiktok.com/v/123.html").as_deref(), None);
-        assert_eq!(tiktok_id("https://www.tiktok.com/video/42").as_deref(), Some("42"));
-        assert_eq!(tiktok_id("https://vt.tiktok.com/ZSt82Pgcs/"), None);
-        assert_eq!(tiktok_id("https://evil.com/@a/video/1"), None);
-        assert_eq!(tiktok_id("https://tiktok.com.evil.com/@a/video/1"), None);
-    }
-
-    #[test]
-    fn media_hosts() {
-        assert!(media_url_ok("https://v16-webapp-prime.tiktok.com/video/tos/x/?mime_type=video_mp4"));
-        assert!(media_url_ok("https://v19.tiktokcdn-us.com/a"));
-        assert!(!media_url_ok("http://v16-webapp-prime.tiktok.com/video/"));
-        assert!(!media_url_ok("https://tiktok.com.evil.com/video/"));
-        assert!(!media_url_ok("https://127.0.0.1/video/"));
-        assert!(!media_url_ok("https://a@v16.tiktok.com/video/"));
-        assert!(!media_url_ok("https://v16.tiktok.com:8443/video/"));
-    }
-
+    use super::site_of;
     #[test]
     fn sites() {
         assert_eq!(site_of("www.douyin.com"), "douyin.com");

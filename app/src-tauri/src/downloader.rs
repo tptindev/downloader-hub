@@ -104,8 +104,8 @@ pub struct Info {
     pub has_video: bool,
     pub has_audio: bool,
     pub entries: usize,
-    /// TikTok shop video whose picture TikTok hides from links: only the
-    /// extension (on the open video) can get it. Set by the dlh plugin.
+    /// TikTok shop video whose picture neither TikTok's web data nor TikTok
+    /// Lite gave (usually TikTok limiting requests). Set by the dlh plugin.
     pub shop_video: bool,
 }
 
@@ -172,10 +172,6 @@ fn base_command(app: &AppHandle, t: &ToolPaths, url: &str) -> Result<tokio::proc
     // Cookies the browser extension sent for this site (Douyin web, Bilibili HD…).
     if let Some(c) = crate::cookies::file_for_url(app, url) {
         cmd.arg("--cookies").arg(c);
-    }
-    // Played MP4 links of TikTok shop videos, for the dlh plugin.
-    if let Some(h) = crate::cookies::tiktok_hints_file(app) {
-        cmd.env("DLH_TIKTOK_HINTS", h);
     }
     #[cfg(windows)]
     cmd.creation_flags(tools::CREATE_NO_WINDOW);
@@ -582,7 +578,7 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         }
         JobEvent { id, kind: "cancelled".into(), ..Default::default() }
     } else if status.success() && !playlist && shop_audio_only && !quality.starts_with("audio") {
-        // Shop video without a usable played link: say so instead of leaving
+        // Shop video TikTok gave no picture for: say so instead of leaving
         // an audio-only file that looks like a finished video.
         JobEvent { id, kind: "error".into(), message: Some(TIKTOK_SHOP_MSG.into()), file: files.last().cloned(), ..Default::default() }
     } else if status.success() && !files.is_empty() {
@@ -599,8 +595,8 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
 }
 
 /// The UI translates this exact message (`job.tiktokShop`).
-pub const TIKTOK_SHOP_MSG: &str = "TikTok shop video: TikTok only gives the audio to links. \
-Open the video in your browser, let it play, then use the Downloader Hub button on the page.";
+pub const TIKTOK_SHOP_MSG: &str = "TikTok shop video: TikTok gave only the audio this time. \
+TikTok may be limiting requests; try again in a few minutes.";
 
 fn is_audio_file(path: &str) -> bool {
     std::path::Path::new(path)

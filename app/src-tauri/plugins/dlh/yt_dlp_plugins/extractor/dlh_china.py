@@ -8,16 +8,16 @@ Loaded by yt-dlp through ``--plugin-dirs`` (the app passes this folder).
 * BiliBili     – override: when bilibili.com answers 412 (anti-bot, common
                  outside China) fall back to the public player APIs.
 * TikTok       – override: shop videos (with a cart) have no video link in the
-                 web data, only the audio. The browser extension sends the MP4
-                 links its player loaded (file in DLH_TIKTOK_HINTS); the one
-                 whose length matches the video is added as a format.
+                 web data, only the audio. The video formats then come from
+                 TikTok Lite's feed API (unsigned, no cookies).
 """
 
 import json
-import os
+import random
 import re
-import struct
+import time
 import urllib.parse
+import uuid
 
 from yt_dlp.extractor.bilibili import BiliBiliIE
 from yt_dlp.extractor.common import InfoExtractor
@@ -353,82 +353,18 @@ class BiliBiliDLHIE(BiliBiliIE, plugin_name='dlh'):
 
 
 # --------------------------------------------------------------------- TikTok
-_MP4_CODECS = {'avc1': 'h264', 'avc3': 'h264', 'hvc1': 'h265', 'hev1': 'h265', 'av01': 'av01'}
-
-
-def _mp4_boxes(buf, start, end):
-    i = start
-    while i + 8 <= end:
-        size, kind = struct.unpack('>I4s', buf[i:i + 8])
-        head = 8
-        if size == 1:
-            if i + 16 > end:
-                return
-            size, head = struct.unpack('>Q', buf[i + 8:i + 16])[0], 16
-        elif size == 0:
-            size = end - i
-        if size < head:
-            return
-        yield kind, i + head, min(i + size, end)
-        i += size
-
-
-def _mp4_info(data):
-    """Duration and tracks of an MP4 from its first bytes (``moov`` comes first
-    in TikTok's files). Returns ``{duration, video: {codec, w, h} | None, audio}``."""
-    out = {'duration': None, 'video': None, 'audio': False}
-
-    def walk(start, end, track):
-        for kind, a, b in _mp4_boxes(data, start, end):
-            if kind in (b'mdia', b'minf', b'stbl'):
-                walk(a, b, track)
-            elif kind == b'tkhd' and b - a >= 84:
-                w, h = struct.unpack('>II', data[b - 8:b])
-                track['w'], track['h'] = w >> 16, h >> 16
-            elif kind == b'hdlr' and b - a >= 12:
-                track['type'] = data[a + 8:a + 12]
-            elif kind == b'stsd' and b - a >= 16:
-                track['codec'] = data[a + 12:a + 16].decode('latin-1')
-
-    for kind, s, e in _mp4_boxes(data, 0, len(data)):
-        if kind != b'moov':
-            continue
-        for k, a, b in _mp4_boxes(data, s, e):
-            if k == b'mvhd' and b - a >= 20:
-                if data[a] == 1 and b - a >= 32:
-                    scale, length = struct.unpack('>IQ', data[a + 20:a + 32])
-                else:
-                    scale, length = struct.unpack('>II', data[a + 12:a + 20])
-                if scale:
-                    out['duration'] = length / scale
-            elif k == b'trak':
-                track = {}
-                walk(a, b, track)
-                if track.get('type') == b'vide':
-                    out['video'] = track
-                elif track.get('type') == b'soun':
-                    out['audio'] = True
-    return out
-
-
-def _tiktok_hint(video_id):
-    path = os.environ.get('DLH_TIKTOK_HINTS')
-    if not path or not video_id:
-        return None
-    try:
-        with open(path, encoding='utf-8-sig') as f:
-            return (json.load(f) or {}).get(str(video_id))
-    except (OSError, ValueError):
-        return None
+# TikTok Lite's feed API answers unsigned requests without cookies, and gives
+# shop videos the play links the web data leaves out. Only this host answers.
+_LITE_HOST = 'api22-normal-c-alisg.tiktokv.com'
+_LITE_VERSION = ('35.1.3', '350103', '2023501030')
+_LITE_UA = (f'com.ss.android.ugc.tiktok_lite/{_LITE_VERSION[2]} (Linux; U; Android 13; en_US; '
+            'Pixel 7; Build/TD1A.220804.031; Cronet/58.0.2991.0)')
 
 
 class TikTokDLHIE(TikTokIE, plugin_name='dlh'):
-    """yt-dlp's TikTok extractor. For shop videos, whose web data hides the
-    video, adds the link the browser played (sent by the extension). Sets
-    ``dlh_shop_video`` when the picture could not be had."""
-
-    _PLAYED_HEADERS = {'Referer': 'https://www.tiktok.com/'}
-    _HEAD_BYTES = 512 * 1024
+    """yt-dlp's TikTok extractor. Shop videos (with a cart) have no video link in
+    TikTok's web data, only the audio: the video formats then come from TikTok
+    Lite's feed API. Sets ``dlh_shop_video`` when the picture could not be had."""
 
     def _parse_aweme_video_web(self, aweme_detail, webpage_url, video_id, extract_flat=False):
         self._dlh_shop = False
@@ -441,60 +377,82 @@ class TikTokDLHIE(TikTokIE, plugin_name='dlh'):
         formats = super()._extract_web_formats(aweme_detail)
         if any(f.get('vcodec') != 'none' for f in formats) or aweme_detail.get('imagePost'):
             return formats
-        shop = bool(aweme_detail.get('isECVideo'))
-        played = self._played_format(aweme_detail)
-        if played:
-            formats.append(played)
-        elif shop:
+        lite = self._lite_formats(str(aweme_detail.get('id') or ''))
+        if lite:
+            formats.extend(lite)
+        elif aweme_detail.get('isECVideo'):
             self._dlh_shop = True
-            self.report_warning(
-                'TikTok shop video: TikTok only gives the audio to links. Open the video in the '
-                'browser and use the Downloader Hub button there to get the picture.')
+            self.report_warning('TikTok shop video: TikTok did not give the picture, only the audio')
         return formats
 
-    def _played_format(self, aweme_detail):
-        video_id = str(aweme_detail.get('id') or '')
-        hint = _tiktok_hint(video_id)
-        if not hint:
-            return None
-        # The played links only answer with the browser's tiktok.com cookies.
-        for c in hint.get('cookies') or []:
-            if c.get('name') and c.get('domain'):
-                self._set_cookie(
-                    c['domain'], c['name'], c.get('value') or '',
-                    expire_time=int_or_none(c.get('expirationDate')),
-                    path=c.get('path') or '/', secure=bool(c.get('secure')))
-        want = int_or_none(traverse_obj(aweme_detail, ('video', 'duration')))
-        for url in hint.get('urls') or []:
-            if not url_or_none(url):
-                continue
-            urlh = self._request_webpage(
-                url, video_id, 'Checking a link played in the browser', fatal=False,
-                headers={**self._PLAYED_HEADERS, 'Range': f'bytes=0-{self._HEAD_BYTES - 1}'})
-            if not urlh:
-                continue
-            try:
-                data = urlh.read(self._HEAD_BYTES)
-            except Exception:
-                continue
-            info = _mp4_info(data)
-            video = info['video']
-            if not video:
-                continue
-            if want and (info['duration'] is None or abs(info['duration'] - want) > 1.5):
-                continue
-            size = self._search_regex(r'/(\d+)\s*$', urlh.headers.get('Content-Range') or '', 'size', default=None)
-            return {
-                'format_id': 'played',
-                'format_note': 'played in browser',
-                'url': url,
-                'ext': 'mp4',
-                'vcodec': _MP4_CODECS.get(video.get('codec'), video.get('codec')),
-                'acodec': 'aac' if info['audio'] else 'none',
-                'width': video.get('w') or None,
-                'height': video.get('h') or None,
-                'filesize': int_or_none(size),
-                'http_headers': self._PLAYED_HEADERS,
+    def _lite_item(self, video_id):
+        """The video's entry in TikTok Lite's feed, or None (TikTok may answer
+        429 or an empty body when asked too often)."""
+        for attempt in range(2):
+            if attempt:
+                time.sleep(3)
+            now = time.time()
+            query = {
+                'aweme_id': video_id,
+                'aid': '1340', 'app_name': 'tiktok_lite', 'channel': 'googleplay', 'app_type': 'normal',
+                'version_name': _LITE_VERSION[0], 'version_code': _LITE_VERSION[1],
+                'build_number': _LITE_VERSION[0], 'ab_version': _LITE_VERSION[0],
+                'manifest_version_code': _LITE_VERSION[2], 'update_version_code': _LITE_VERSION[2],
+                'device_platform': 'android', 'os': 'android', 'os_api': '29', 'os_version': '13',
+                'device_type': 'Pixel 7', 'device_brand': 'Google', 'resolution': '1080*2400', 'dpi': '420',
+                'host_abi': 'armeabi-v7a', 'ssmix': 'a', 'is_pad': '0', 'ac': 'wifi', 'ac2': 'wifi5g', 'uoo': '1',
+                'language': 'en', 'app_language': 'en', 'locale': 'en', 'region': 'US', 'current_region': 'US',
+                'sys_region': 'US', 'carrier_region': 'US', 'op_region': 'US', 'residence': 'US',
+                'timezone_name': 'America/New_York', 'timezone_offset': '-14400',
+                'device_id': str(random.randint(7_000_000_000_000_000_000, 7_400_000_000_000_000_000)),
+                'openudid': uuid.uuid4().hex[:16], 'cdid': str(uuid.uuid4()),
+                'ts': str(int(now)), '_rticket': str(int(now * 1000)),
             }
-        self.report_warning('None of the links played in the browser matches this video')
+            data = self._download_json(
+                f'https://{_LITE_HOST}/aweme/v1/feed/', video_id,
+                note='Asking TikTok Lite for the video', errnote='TikTok Lite did not answer',
+                query=query, headers={'User-Agent': _LITE_UA, 'Accept': 'application/json'},
+                fatal=False, expected_status=429)
+            # The feed lists other videos too: take only this one.
+            item = next((a for a in traverse_obj(data, ('aweme_list', ..., {dict})) or []
+                         if str(a.get('aweme_id')) == video_id), None)
+            if item:
+                return item
         return None
+
+    def _lite_formats(self, video_id):
+        item = video_id and self._lite_item(video_id)
+        video = traverse_obj(item, ('video', {dict})) or {}
+        formats = []
+
+        def add(addr, format_id, vcodec, tbr=None):
+            for url in traverse_obj(addr, ('url_list', ..., {url_or_none})) or []:
+                if 'aweme/v1' in url:  # links back to the API, often blocked
+                    continue
+                formats.append({
+                    'format_id': format_id,
+                    'format_note': 'TikTok Lite',
+                    'url': url,
+                    'ext': 'mp4',
+                    'vcodec': vcodec,
+                    'acodec': 'aac',
+                    'width': int_or_none(addr.get('width')),
+                    'height': int_or_none(addr.get('height')),
+                    'filesize': int_or_none(addr.get('data_size')),
+                    'tbr': tbr,
+                    'http_headers': {'User-Agent': _LITE_UA},
+                })
+
+        # download_addr carries the watermark: left out.
+        if video.get('play_addr_bytevc1'):
+            add(video['play_addr_bytevc1'], 'lite_h265', 'h265')
+        if video.get('play_addr_h264'):
+            add(video['play_addr_h264'], 'lite_h264', 'h264')
+        elif video.get('play_addr'):
+            add(video['play_addr'], 'lite_play', 'h265' if video.get('is_bytevc1') else 'h264')
+        for br in traverse_obj(video, ('bit_rate', ..., {dict})) or []:
+            add(br.get('play_addr') or {}, f"lite_{br.get('gear_name') or 'br'}",
+                'h265' if br.get('is_bytevc1') or br.get('is_h265') else 'h264',
+                float_or_none(br.get('bit_rate'), 1000))
+        self._remove_duplicate_formats(formats)
+        return formats

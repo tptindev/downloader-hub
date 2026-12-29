@@ -29,7 +29,6 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:47219/*",
-    "*://*.tiktok.com/*",
     "*://*.douyin.com/*",
     "*://*.iesdouyin.com/*",
     "*://*.kuaishou.com/*",

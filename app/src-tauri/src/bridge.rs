@@ -78,18 +78,6 @@ struct DownloadBody {
     cookies: Vec<cookies::BrowserCookie>,
     #[serde(default)]
     source: Option<String>,
-    /// TikTok shop videos: MP4 links the tab's player loaded, plus tiktok.com
-    /// cookies (see `cookies::save_tiktok_media`).
-    #[serde(default)]
-    media: Option<MediaBody>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MediaBody {
-    #[serde(default)]
-    urls: Vec<String>,
-    #[serde(default)]
-    cookies: Vec<cookies::BrowserCookie>,
 }
 
 fn is_http(u: &str) -> bool {
@@ -154,11 +142,6 @@ fn handle(app: &AppHandle, req: &mut tiny_http::Request, origin: Option<&str>) -
             if !b.cookies.is_empty() {
                 if let Err(e) = cookies::save(app, &b.cookies) {
                     eprintln!("cookies: {e}");
-                }
-            }
-            if let Some(m) = &b.media {
-                if let Err(e) = cookies::save_tiktok_media(app, &b.url, &m.urls, &m.cookies) {
-                    eprintln!("tiktok media: {e}");
                 }
             }
             if b.quality == "ask" {

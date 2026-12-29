@@ -89,43 +89,15 @@ function deepLink(url, quality) {
   return `downloaderhub://add?url=${encodeURIComponent(url)}&q=${encodeURIComponent(quality)}`;
 }
 
-function isTikTok(url) {
-  try { return /(^|\.)tiktok\.com$/.test(new URL(url).hostname); } catch { return false; }
-}
-
-// TikTok shop videos: MP4 links the tab's player loaded (see content.js), plus
-// tiktok.com visitor cookies (the links answer 403 without tt_chain_token).
-// Sent only with a download from a TikTok tab; the app keeps them for an hour.
-const TIKTOK_MEDIA_COOKIES = ["tt_chain_token", "ttwid", "msToken"];
-
-async function tiktokMedia(url, tabId, media) {
-  if (!isTikTok(url)) return undefined;
-  if (!media?.length && tabId != null) {
-    media = await chrome.tabs.sendMessage(tabId, { type: "played-media", url }).catch(() => undefined);
-  }
-  if (!media?.length) return undefined;
-  // Only the visitor cookies the played links check, never the login ones.
-  const cookies = (await chrome.cookies.getAll({ domain: "tiktok.com" }).catch(() => []))
-    .filter((c) => TIKTOK_MEDIA_COOKIES.includes(c.name));
-  return {
-    urls: media.slice(0, 12),
-    cookies: cookies.map((c) => ({
-      domain: c.domain, name: c.name, value: c.value, path: c.path, secure: c.secure,
-      httpOnly: c.httpOnly, hostOnly: c.hostOnly, expirationDate: c.expirationDate,
-    })),
-  };
-}
-
-async function sendToApp({ url, quality = "default", title, tabId, pageUrl, media }) {
+async function sendToApp({ url, quality = "default", title, tabId, pageUrl }) {
   // Cookies of the video's site (or of the page it was found on).
   let cookies = await cookiesFor(url);
   if (!cookies.length && pageUrl) cookies = await cookiesFor(pageUrl);
-  const played = await tiktokMedia(url, tabId, media);
   try {
     const r = await fetch(`${BRIDGE}/download`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, quality, title, cookies, media: played }),
+      body: JSON.stringify({ url, quality, title, cookies }),
       signal: AbortSignal.timeout(4000),
     });
     const j = await r.json().catch(() => ({}));
@@ -186,7 +158,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     return false;
   }
   if (msg?.type === "download") {
-    sendToApp({ url: msg.url, quality: msg.quality, title: msg.title, tabId: msg.tabId ?? sender.tab?.id, media: msg.media }).then(reply);
+    sendToApp({ url: msg.url, quality: msg.quality, title: msg.title, tabId: msg.tabId ?? sender.tab?.id }).then(reply);
     return true;
   }
 });
