@@ -348,6 +348,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(downloader::Jobs::default())
+        .manage(downloader::ProbeCache::default())
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,

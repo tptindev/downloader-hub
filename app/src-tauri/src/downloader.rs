@@ -121,6 +121,10 @@ fn revive(mut list: Vec<Job>) -> Vec<Job> {
 /// Loads the saved jobs at startup and clears work folders no unfinished job
 /// owns. Call `pump` once the tools are ready to start them.
 pub fn restore(app: &AppHandle) {
+    // Saved link info lives only for minutes: none of it outlives the app.
+    if let Some(dir) = probe_dir(app) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     let saved: Vec<Job> = jobs_path(app)
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -185,7 +189,7 @@ async fn run(app: AppHandle, id: String) {
     let root = std::path::PathBuf::from(&settings.download_dir);
     let finish = match download(app.clone(), id.clone(), settings).await {
         Ok(f) => f,
-        Err(e) => Finish { ev: JobEvent { id: id.clone(), kind: "error".into(), message: Some(e), ..Default::default() }, retryable: false, keep_work: false },
+        Err(e) => Finish { ev: JobEvent { id: id.clone(), kind: "error".into(), message: Some(e), ..Default::default() }, retryable: false, keep_work: false, stale_info: false },
     };
     let (cancel_asked, attempt) = {
         let state = app.state::<Jobs>();
@@ -213,7 +217,7 @@ async fn run(app: AppHandle, id: String) {
     }
     if ev.kind == "error" && finish.retryable && attempt < MAX_ATTEMPTS {
         // Keep the work folder and .part files: the retry continues them.
-        let delay = RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)];
+        let delay = if finish.stale_info { 0 } else { RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)] };
         let job = {
             let state = app.state::<Jobs>();
             let mut inner = state.0.lock().unwrap();
@@ -336,6 +340,9 @@ struct Finish {
     retryable: bool,
     /// Leave the job's work folder (it holds a file that could not be moved).
     keep_work: bool,
+    /// Failed while using saved link info (links in it may have expired):
+    /// run again at once, extracting afresh.
+    stale_info: bool,
 }
 
 /// Is this yt-dlp error output worth another try later?
@@ -411,7 +418,7 @@ fn default_quality() -> String {
     "default".into()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Info {
     pub kind: String,
     pub id: String,
@@ -537,7 +544,118 @@ fn size_of(f: &Value) -> Option<u64> {
         .map(|s| s as u64)
 }
 
+// ------------------------------------------------------------------ probe cache
+
+/// How long a link's info is reused (the app, the extension popup and MCP all
+/// ask for it, and a download right after can skip extracting it again).
+const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+pub struct ProbeCache(Mutex<ProbeInner>);
+
+#[derive(Default)]
+struct ProbeInner {
+    map: HashMap<String, Cached>,
+    /// One yt-dlp per link at a time: a second caller waits for the first.
+    locks: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// Last failure per link, handed to the callers that were waiting for it.
+    failed: HashMap<String, (std::time::Instant, String)>,
+}
+
+#[derive(Clone)]
+struct Cached {
+    at: std::time::Instant,
+    info: Info,
+    /// yt-dlp's info JSON of a single video, for `--load-info-json`.
+    json: Option<std::path::PathBuf>,
+}
+
+fn probe_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("probe"))
+}
+
+fn cached(app: &AppHandle, url: &str) -> Option<Cached> {
+    let state = app.state::<ProbeCache>();
+    let inner = state.0.lock().unwrap();
+    inner.map.get(url).filter(|c| c.at.elapsed() < PROBE_TTL).cloned()
+}
+
+/// Fresh info JSON saved for this link, if any.
+fn cached_info_json(app: &AppHandle, url: &str) -> Option<std::path::PathBuf> {
+    cached(app, url)?.json.filter(|p| p.is_file())
+}
+
+/// Drops a link's saved info (its download failed with it).
+fn forget_probe(app: &AppHandle, url: &str) {
+    app.state::<ProbeCache>().0.lock().unwrap().map.retain(|k, c| k != url && c.info.url != url);
+}
+
+fn store_probe(app: &AppHandle, url: &str, info: &Info, raw: &[u8]) {
+    let json = (info.kind == "video")
+        .then(|| probe_dir(app))
+        .flatten()
+        .and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            // Old files: anything past the time it could still be used.
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let old = e.metadata().and_then(|m| m.modified()).ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > PROBE_TTL * 2);
+                    if old {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let path = dir.join(format!("{}.info.json", new_id()));
+            std::fs::write(&path, raw).ok()?;
+            Some(path)
+        });
+    let entry = Cached { at: std::time::Instant::now(), info: info.clone(), json };
+    let state = app.state::<ProbeCache>();
+    let mut inner = state.0.lock().unwrap();
+    inner.map.retain(|_, c| c.at.elapsed() < PROBE_TTL);
+    inner.map.insert(url.to_string(), entry.clone());
+    if info.url != url {
+        inner.map.insert(info.url.clone(), entry);
+    }
+}
+
+/// Info about a link: from the cache when it was asked for in the last few
+/// minutes, else from yt-dlp (one run per link even with several callers).
 pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
+    if let Some(c) = cached(app, url) {
+        return Ok(c.info);
+    }
+    let asked = std::time::Instant::now();
+    let lock = app.state::<ProbeCache>().0.lock().unwrap().locks.entry(url.to_string()).or_default().clone();
+    let _turn = lock.lock().await;
+    if let Some(c) = cached(app, url) {
+        return Ok(c.info);
+    }
+    // The run this caller waited for failed: share its error. A later ask
+    // (the user tries again) runs yt-dlp again.
+    if let Some((at, e)) = app.state::<ProbeCache>().0.lock().unwrap().failed.get(url) {
+        if *at > asked {
+            return Err(e.clone());
+        }
+    }
+    let r = probe_fresh(app, url).await;
+    {
+        let state = app.state::<ProbeCache>();
+        let mut inner = state.0.lock().unwrap();
+        inner.locks.remove(url);
+        inner.failed.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(60));
+        if let Err(e) = &r {
+            inner.failed.insert(url.to_string(), (std::time::Instant::now(), e.clone()));
+        }
+    }
+    let (info, raw) = r?;
+    store_probe(app, url, &info, &raw);
+    Ok(info)
+}
+
+async fn probe_fresh(app: &AppHandle, url: &str) -> Result<(Info, Vec<u8>), String> {
     let t = tools::resolve(app);
     let mut cmd = base_command(app, &t, url)?;
     cmd.args(["-J", "--flat-playlist", "--no-playlist", "--extractor-retries", "3", "--", url]);
@@ -593,7 +711,7 @@ pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
     let has_video = formats.iter().any(is_video) || (formats.is_empty() && kind == "video");
     let has_audio = formats.iter().any(is_audio) || formats.is_empty();
 
-    Ok(Info {
+    let info = Info {
         id: s("id").unwrap_or_default(),
         title: s("title").or_else(|| s("fulltitle")).unwrap_or_else(|| url.to_string()),
         thumbnail,
@@ -609,7 +727,8 @@ pub async fn probe(app: &AppHandle, url: &str) -> Result<Info, String> {
         has_video,
         has_audio,
         shop_video: !has_video && v.get("dlh_shop_video").and_then(|b| b.as_bool()).unwrap_or(false),
-    })
+    };
+    Ok((info, out.stdout))
 }
 
 /// yt-dlp arguments for a quality choice.
@@ -777,6 +896,9 @@ fn parse_f(s: &str) -> Option<f64> {
 async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Finish, String> {
     let job = get_job(&app, &id).ok_or("job not found")?;
     let (url, quality, playlist) = (job.url, job.quality, job.playlist);
+    // A single video whose info was just fetched: skip extracting it again
+    // (~4 s on YouTube). Retries always extract afresh.
+    let info_json = (!playlist && job.attempt <= 1).then(|| cached_info_json(&app, &url)).flatten();
     let t = tools::resolve(&app);
     let mut cmd = base_command(&app, &t, &url)?;
 
@@ -835,9 +957,11 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Fini
             "after_move:DLH_FILE|%(filepath)s",
             "--print",
             "after_move:DLH_SHOP|%(dlh_shop_video|)s",
-            "--",
-            &url,
         ]);
+    match &info_json {
+        Some(p) => cmd.arg("--load-info-json").arg(p),
+        None => cmd.args(["--", &url]),
+    };
 
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start yt-dlp: {e}"))?;
     if let Some(pid) = child.id() {
@@ -968,7 +1092,13 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Fini
         }
         JobEvent { id, kind: "error".into(), message: Some(msg), ..Default::default() }
     };
-    Ok(Finish { ev, retryable: retry, keep_work })
+    // Only yt-dlp itself failing can come from old info (not a shop video or
+    // "nothing downloaded").
+    let stale_info = info_json.is_some() && ev.kind == "error" && !keep_work && !status.success();
+    if stale_info {
+        forget_probe(&app, &url);
+    }
+    Ok(Finish { ev, retryable: retry || stale_info, keep_work, stale_info })
 }
 
 /// Folders (in the download folder) where audio downloads are made; the
