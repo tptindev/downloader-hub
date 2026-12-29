@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,18 +69,83 @@ fn settings_path(app: &AppHandle) -> PathBuf {
 
 /// Returns the settings and whether they existed on disk (false on first run).
 pub fn load(app: &AppHandle) -> (Settings, bool) {
-    let path = settings_path(app);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => (serde_json::from_str(&text).unwrap_or_default(), true),
-        Err(_) => (Settings::default(), false),
+    load_from(&settings_path(app))
+}
+
+fn load_from(path: &Path) -> (Settings, bool) {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            match serde_json::from_slice(&bytes) {
+                Ok(s) => (s, true),
+                Err(_) => {
+                    if std::fs::copy(path, path.with_extension("json.bad")).is_ok() {
+                        crate::logging::warn(
+                            "Invalid settings JSON; preserved as settings.json.bad, using defaults",
+                        );
+                    } else {
+                        crate::logging::warn("Invalid settings JSON; backup failed, keeping original and using defaults");
+                    }
+                    (Settings::default(), true)
+                }
+            }
+        }
+        Err(_) => (Settings::default(), path.exists()),
     }
 }
 
 pub fn save(app: &AppHandle, s: &Settings) -> Result<(), String> {
-    let path = settings_path(app);
+    save_to(&settings_path(app), s).map_err(|e| e.to_string())
+}
+
+fn save_to(path: &Path, s: &Settings) -> std::io::Result<()> {
+    // All writers share the fixed temporary filename.
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(s)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&text)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_replaces_existing_file() {
+        let dir = crate::logging::tests::TempDir::new();
+        let path = dir.0.join("settings.json");
+        save_to(&path, &Settings::default()).unwrap();
+        let changed = Settings {
+            language: "vi".into(),
+            ..Settings::default()
+        };
+        save_to(&path, &changed).unwrap();
+        assert_eq!(load_from(&path).0.language, "vi");
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn corrupt_settings_are_preserved() {
+        let dir = crate::logging::tests::TempDir::new();
+        let path = dir.0.join("settings.json");
+        assert!(!load_from(&path).1);
+        let broken = b"{broken JSON";
+        std::fs::write(&path, broken).unwrap();
+        let (s, existed) = load_from(&path);
+        assert!(existed);
+        assert_eq!(s.language, Settings::default().language);
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        assert_eq!(
+            std::fs::read(path.with_extension("json.bad")).unwrap(),
+            broken
+        );
+    }
 }
