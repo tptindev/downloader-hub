@@ -266,6 +266,7 @@ pub fn start(app: AppHandle) {
             let host = get(&req, "Host");
             let origin = get(&req, "Origin");
             if !request_allowed(host.as_deref(), origin.as_deref()) {
+                crate::logging::warn(format!("bridge 403 method={} path={} origin={}", req.method(), req.url().split('?').next().unwrap_or(""), origin.as_deref().unwrap_or("<none>")));
                 let _ = req.respond(err(403, "forbidden", None));
                 continue;
             }
@@ -273,6 +274,9 @@ pub fn start(app: AppHandle) {
             let app = app.clone();
             std::thread::spawn(move || {
                 let resp = handle(&app, &mut req, origin.as_deref());
+                if resp.status_code().0 >= 400 {
+                    crate::logging::warn(format!("bridge {} method={} path={} origin={}", resp.status_code().0, req.method(), req.url().split('?').next().unwrap_or(""), origin.as_deref().unwrap_or("<none>")));
+                }
                 let _ = req.respond(resp);
             });
         }

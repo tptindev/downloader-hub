@@ -2,6 +2,7 @@ mod bridge;
 mod cookies;
 mod downloader;
 mod library;
+mod logging;
 pub mod mcp;
 mod settings;
 mod tools;
@@ -366,8 +367,10 @@ pub fn run() {
             notify,
             read_clipboard,
             app_info,
+            logging::export_diagnostics,
         ])
         .setup(|app| {
+            logging::init(app.handle());
             let handle = app.handle().clone();
             let (s, existed) = settings::load(&handle);
             if !existed {
@@ -378,6 +381,7 @@ pub fn run() {
                 eprintln!("autostart: {e}");
             }
             let minimized = s.start_minimized && std::env::args().any(|a| a == "--minimized");
+            logging::info(format!("start v{}, minimized={minimized}", env!("CARGO_PKG_VERSION")));
             app.manage(AppState { settings: Mutex::new(s), external: Mutex::new(Vec::new()) });
 
             allow_media_dirs(&handle);
