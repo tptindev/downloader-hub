@@ -33,6 +33,8 @@ pub struct Settings {
     pub last_update_check: u64,
     /// How many downloads run at once (1-8); the rest wait in the queue.
     pub max_parallel: u32,
+    /// Total download speed cap in MB/s, shared by the running downloads (0 = none).
+    pub speed_limit: u32,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             language: "auto".into(),
             last_update_check: 0,
             max_parallel: 3,
+            speed_limit: 0,
         }
     }
 }

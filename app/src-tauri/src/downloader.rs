@@ -935,8 +935,9 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Fini
             "--progress",
             "--no-mtime",
             "--embed-metadata",
+            // HLS/DASH: 8 pieces at once measured ~40% faster than 4 (#15).
             "--concurrent-fragments",
-            "4",
+            "8",
             "--retries",
             "5",
             "--fragment-retries",
@@ -958,6 +959,13 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Fini
             "--print",
             "after_move:DLH_SHOP|%(dlh_shop_video|)s",
         ]);
+    if settings.speed_limit > 0 {
+        // The cap is for the whole app: share it between the download slots.
+        let per = (settings.speed_limit as u64 * 1024 / settings.max_parallel.clamp(1, 8) as u64).max(64);
+        // yt-dlp caps each fragment, not the whole download: with 8 at once
+        // HLS ran 8x over the cap. A capped download needs no parallel pieces.
+        cmd.arg("--limit-rate").arg(format!("{per}K")).args(["--concurrent-fragments", "1"]);
+    }
     match &info_json {
         Some(p) => cmd.arg("--load-info-json").arg(p),
         None => cmd.args(["--", &url]),
