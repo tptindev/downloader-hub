@@ -36,6 +36,14 @@ fn allowed_origin(origin: &str) -> bool {
         .any(|p| origin.starts_with(p))
 }
 
+fn host_allowed(host: &str) -> bool {
+    [format!("127.0.0.1:{PORT}"), format!("localhost:{PORT}")].iter().any(|h| h == host)
+}
+
+fn request_allowed(host: Option<&str>, origin: Option<&str>) -> bool {
+    host.is_some_and(host_allowed) && origin.is_none_or(allowed_origin)
+}
+
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
 }
@@ -99,7 +107,11 @@ fn err(status: u16, msg: impl Into<String>, o: Option<&str>) -> Resp {
 /// Is `path` a media file inside the download folder? Only those may be opened.
 fn inside_downloads(app: &AppHandle, path: &str) -> Option<std::path::PathBuf> {
     let dir = app.state::<AppState>().settings.lock().unwrap().download_dir.clone();
-    let root = std::fs::canonicalize(dir).ok()?;
+    inside_downloads_at(std::path::Path::new(&dir), std::path::Path::new(path))
+}
+
+fn inside_downloads_at(root: &std::path::Path, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
     let p = std::fs::canonicalize(path).ok()?;
     let media = p.extension().and_then(|e| e.to_str()).and_then(library::kind_of).is_some();
     (p.starts_with(&root) && p.is_file() && media).then_some(p)
@@ -244,7 +256,6 @@ pub fn start(app: AppHandle) {
                 return;
             }
         };
-        let hosts = [format!("127.0.0.1:{PORT}"), format!("localhost:{PORT}")];
         for mut req in server.incoming_requests() {
             fn get(req: &tiny_http::Request, name: &'static str) -> Option<String> {
                 req.headers()
@@ -252,10 +263,9 @@ pub fn start(app: AppHandle) {
                     .find(|h| h.field.equiv(name))
                     .map(|h| h.value.as_str().to_string())
             }
-            let host_ok = get(&req, "Host").is_some_and(|h| hosts.contains(&h));
+            let host = get(&req, "Host");
             let origin = get(&req, "Origin");
-            let origin_ok = origin.as_deref().is_none_or(allowed_origin);
-            if !host_ok || !origin_ok {
+            if !request_allowed(host.as_deref(), origin.as_deref()) {
                 let _ = req.respond(err(403, "forbidden", None));
                 continue;
             }
@@ -267,4 +277,86 @@ pub fn start(app: AppHandle) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempDir;
+
+    #[test]
+    fn browser_origins() {
+        assert!(request_allowed(Some("127.0.0.1:47219"), Some("chrome-extension://abc")));
+        for origin in ["http://evil.example", "https://localhost", "null", ""] {
+            assert!(!request_allowed(Some("127.0.0.1:47219"), Some(origin)), "{origin}");
+        }
+    }
+
+    #[test]
+    fn hosts_require_loopback_and_bridge_port() {
+        for host in ["127.0.0.1:47219", "localhost:47219"] {
+            assert!(host_allowed(host), "{host}");
+            assert!(request_allowed(Some(host), Some("chrome-extension://abc")));
+            assert!(request_allowed(Some(host), None));
+        }
+        for host in ["evil.com", "127.0.0.1:80", "localhost", "", "127.0.0.1:47219.evil.com"] {
+            assert!(!host_allowed(host), "{host}");
+            assert!(!request_allowed(Some(host), Some("chrome-extension://abc")));
+        }
+        assert!(!request_allowed(None, Some("chrome-extension://abc")));
+        assert!(!request_allowed(None, None));
+    }
+
+    #[test]
+    fn download_urls_require_http() {
+        for url in ["http://example.com/video", "https://example.com/video"] {
+            assert!(is_http(url));
+        }
+        for url in ["file:///video.mp4", "javascript:alert(1)", "ftp://example.com/video", ""] {
+            assert!(!is_http(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn open_requires_existing_media_within_downloads() {
+        let temp = TempDir::new();
+        let root = temp.0.join("downloads");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        let inside = root.join("nested/video.MP4");
+        let outside = temp.0.join("outside.mp4");
+        let text = root.join("notes.txt");
+        for p in [&inside, &outside, &text] {
+            std::fs::write(p, b"test").unwrap();
+        }
+        assert_eq!(inside_downloads_at(&root, &inside), Some(std::fs::canonicalize(&inside).unwrap()));
+        for p in [outside, root.join("../outside.mp4"), text, root.clone(), root.join("missing.mp4")] {
+            assert!(inside_downloads_at(&root, &p).is_none(), "{}", p.display());
+        }
+        let sibling = temp.0.join("downloads-other");
+        std::fs::create_dir(&sibling).unwrap();
+        let sibling_file = sibling.join("video.mp4");
+        std::fs::write(&sibling_file, b"test").unwrap();
+        assert!(inside_downloads_at(&root, &sibling_file).is_none());
+    }
+
+    #[test]
+    fn open_rejects_symlink_escaping_downloads() {
+        let temp = TempDir::new();
+        let root = temp.0.join("downloads");
+        std::fs::create_dir(&root).unwrap();
+        let outside = temp.0.join("outside.mp4");
+        std::fs::write(&outside, b"test").unwrap();
+        let link = root.join("link.mp4");
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_file(&outside, &link);
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(&outside, &link);
+        match result {
+            Ok(()) => assert!(inside_downloads_at(&root, &link).is_none()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("symlink test skipped: {e}");
+            }
+            Err(e) => panic!("cannot create test symlink: {e}"),
+        }
+    }
 }

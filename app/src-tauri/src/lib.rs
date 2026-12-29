@@ -436,3 +436,49 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Downloader Hub");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_deep_link;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!("dlh-ci-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create test directory: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("remove test directory");
+        }
+    }
+
+    #[test]
+    fn deep_link_decodes_target_and_quality() {
+        let r = parse_deep_link("downloaderhub://add?url=https%3A%2F%2Fexample.com%2Fwatch%3Fv%3D123%26list%3Dabc&q=720p").unwrap();
+        assert_eq!(r.url, "https://example.com/watch?v=123&list=abc");
+        assert_eq!(r.quality, "720p");
+        assert!(r.title.is_none());
+        assert_eq!(parse_deep_link("downloaderhub://add?url=http%3A%2F%2Fexample.com").unwrap().quality, "ask");
+        assert_eq!(parse_deep_link("downloaderhub://add?url=https://example.com&quality=audio").unwrap().quality, "audio");
+    }
+
+    #[test]
+    fn deep_link_rejects_missing_target_wrong_scheme_and_non_http() {
+        for link in ["downloaderhub://add?q=720p", "https://add?url=https://example.com", "downloaderhub://add?url=javascript%3Aalert(1)", "downloaderhub://add?url=file%3A%2F%2F%2Fvideo.mp4", "downloaderhub://add?url=", "invalid"] {
+            assert!(parse_deep_link(link).is_none(), "{link}");
+        }
+    }
+}
