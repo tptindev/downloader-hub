@@ -90,40 +90,49 @@ pub fn save(app: &AppHandle, cookies: &[BrowserCookie]) -> Result<Vec<String>, S
     let d = dir(app);
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     for (site, list) in &by_site {
-        let mut out = String::from("# Netscape HTTP Cookie File\n# Sent by the Downloader Hub browser extension\n");
-        for c in list {
-            // Values with tabs/newlines would break the format.
-            if c.value.contains(['\t', '\n', '\r']) {
-                continue;
-            }
-            let host_only = c.host_only.unwrap_or(!c.domain.starts_with('.'));
-            let domain = if host_only {
-                c.domain.trim_start_matches('.').to_string()
-            } else if c.domain.starts_with('.') {
-                c.domain.clone()
-            } else {
-                format!(".{}", c.domain)
-            };
-            let prefix = if c.http_only.unwrap_or(false) { "#HttpOnly_" } else { "" };
-            out.push_str(&format!(
-                "{prefix}{domain}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                if host_only { "FALSE" } else { "TRUE" },
-                c.path.as_deref().unwrap_or("/"),
-                if c.secure.unwrap_or(false) { "TRUE" } else { "FALSE" },
-                c.expiration_date.map(|e| e as i64).unwrap_or(0),
-                c.name,
-                c.value
-            ));
-        }
+        let out = netscape(list);
         std::fs::write(d.join(format!("{}.txt", safe_name(site))), out).map_err(|e| e.to_string())?;
     }
     Ok(by_site.into_keys().collect())
 }
 
+fn netscape(list: &[&BrowserCookie]) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n# Sent by the Downloader Hub browser extension\n");
+    for c in list {
+        // Values with tabs/newlines would break the format.
+        if c.value.contains(['\t', '\n', '\r']) {
+            continue;
+        }
+        let host_only = c.host_only.unwrap_or(!c.domain.starts_with('.'));
+        let domain = if host_only {
+            c.domain.trim_start_matches('.').to_string()
+        } else if c.domain.starts_with('.') {
+            c.domain.clone()
+        } else {
+            format!(".{}", c.domain)
+        };
+        let prefix = if c.http_only.unwrap_or(false) { "#HttpOnly_" } else { "" };
+        out.push_str(&format!(
+            "{prefix}{domain}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if host_only { "FALSE" } else { "TRUE" },
+            c.path.as_deref().unwrap_or("/"),
+            if c.secure.unwrap_or(false) { "TRUE" } else { "FALSE" },
+            c.expiration_date.map(|e| e as i64).unwrap_or(0),
+            c.name,
+            c.value
+        ));
+    }
+    out
+}
+
 /// Cookie file for the site of `url`, if the extension has sent one.
 pub fn file_for_url(app: &AppHandle, url: &str) -> Option<PathBuf> {
+    file_for_url_in(&dir(app), url)
+}
+
+fn file_for_url_in(dir: &std::path::Path, url: &str) -> Option<PathBuf> {
     let host = url::Url::parse(url).ok()?.host_str()?.to_string();
-    let p = dir(app).join(format!("{}.txt", safe_name(&site_of(&host))));
+    let p = dir.join(format!("{}.txt", safe_name(&site_of(&host))));
     p.is_file().then_some(p)
 }
 
@@ -176,7 +185,45 @@ pub fn clear(app: &AppHandle, site: Option<&str>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::site_of;
+    use super::*;
+    use crate::tests::TempDir;
+
+    #[test]
+    fn netscape_cookie_fields() {
+        let cookie = |json| serde_json::from_str::<BrowserCookie>(json).unwrap();
+        let host = cookie(r#"{"domain":".example.com","name":"sid","value":"abc","hostOnly":true,"secure":true,"httpOnly":true,"expirationDate":1234.9,"path":"/watch"}"#);
+        let domain = cookie(r#"{"domain":"example.com","name":"token","value":"xyz","hostOnly":false}"#);
+        let inferred = cookie(r#"{"domain":".example.org","name":"session","value":"ok"}"#);
+        let session = cookie(r#"{"domain":"example.net","name":"session","value":"ok"}"#);
+        assert_eq!(netscape(&[&host, &domain, &inferred, &session]), concat!(
+            "# Netscape HTTP Cookie File\n# Sent by the Downloader Hub browser extension\n",
+            "#HttpOnly_example.com\tFALSE\t/watch\tTRUE\t1234\tsid\tabc\n",
+            ".example.com\tTRUE\t/\tFALSE\t0\ttoken\txyz\n",
+            ".example.org\tTRUE\t/\tFALSE\t0\tsession\tok\n",
+            "example.net\tFALSE\t/\tFALSE\t0\tsession\tok\n",
+        ));
+        for value in ["bad\tvalue", "bad\nvalue", "bad\rvalue"] {
+            let mut bad = session.clone();
+            bad.value = value.into();
+            assert_eq!(netscape(&[&bad]).lines().count(), 2);
+        }
+    }
+
+    #[test]
+    fn selects_existing_cookie_file_by_url_and_alias() {
+        let temp = TempDir::new();
+        let bilibili = temp.0.join("bilibili.com.txt");
+        std::fs::write(&bilibili, b"test").unwrap();
+        for url in ["https://www.bilibili.com/video/123", "https://b23.tv/abc"] {
+            assert_eq!(file_for_url_in(&temp.0, url), Some(bilibili.clone()));
+        }
+        for url in ["https://youtube.com/watch?v=123", "invalid", "file:///video.mp4", "https://bilibili.com.evil.example/video"] {
+            assert!(file_for_url_in(&temp.0, url).is_none(), "{url}");
+        }
+        std::fs::create_dir(temp.0.join("youtube.com.txt")).unwrap();
+        assert!(file_for_url_in(&temp.0, "https://youtube.com/").is_none());
+    }
+
     #[test]
     fn sites() {
         assert_eq!(site_of("www.douyin.com"), "douyin.com");
