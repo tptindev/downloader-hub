@@ -29,6 +29,8 @@ pub struct Settings {
     pub language: String,
     /// Unix seconds of the last yt-dlp update check.
     pub last_update_check: u64,
+    /// How many downloads run at once (1-8); the rest wait in the queue.
+    pub max_parallel: u32,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             bridge_enabled: true,
             language: "auto".into(),
             last_update_check: 0,
+            max_parallel: 3,
         }
     }
 }

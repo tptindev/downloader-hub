@@ -102,6 +102,8 @@ fn save_settings(app: AppHandle, new_settings: Settings) -> Result<Settings, Str
     settings::save(&app, &s)?;
     *app.state::<AppState>().settings.lock().unwrap() = s.clone();
     allow_media_dirs(&app);
+    // More parallel downloads allowed: start waiting ones now.
+    downloader::pump(&app);
     Ok(s)
 }
 
@@ -143,6 +145,11 @@ fn start_download(app: AppHandle, id: Option<String>, url: String, quality: Stri
 #[tauri::command]
 fn list_jobs(app: AppHandle) -> Vec<downloader::Job> {
     downloader::list_jobs(&app)
+}
+
+#[tauri::command]
+fn forget_jobs(app: AppHandle, ids: Vec<String>) {
+    downloader::forget(&app, &ids)
 }
 
 #[tauri::command]
@@ -344,6 +351,7 @@ pub fn run() {
             start_download,
             list_jobs,
             cancel_download,
+            forget_jobs,
             list_library,
             delete_media,
             media_meta,
@@ -373,6 +381,8 @@ pub fn run() {
             app.manage(AppState { settings: Mutex::new(s), external: Mutex::new(Vec::new()) });
 
             allow_media_dirs(&handle);
+            // Downloads left unfinished last time come back in the queue.
+            downloader::restore(&handle);
             build_tray(app)?;
             bridge::start(handle.clone());
 
@@ -394,7 +404,10 @@ pub fn run() {
 
             // Install missing tools, then update yt-dlp at most once a day.
             tauri::async_runtime::spawn(async move {
-                if tools::ensure(&handle).await.is_err() {
+                let ready = tools::ensure(&handle).await.is_ok();
+                // Restored downloads start once yt-dlp is there.
+                downloader::pump(&handle);
+                if !ready {
                     return;
                 }
                 let s = settings_of(&handle);

@@ -1,19 +1,25 @@
 //! Runs yt-dlp: probing a link for its info/qualities, and downloading with
 //! live progress. Jobs live here (not in the UI) so the bridge and the MCP
 //! server can start and follow them too.
+//!
+//! Jobs wait in a queue: at most `Settings::max_parallel` run at once, in the
+//! order they were added. The list is saved to `jobs.json`, so unfinished
+//! downloads come back (and resume their `.part` files) after a restart.
+//! Network failures are retried with growing delays.
 
 use crate::settings::Settings;
 use crate::tools::{self, ToolPaths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// One download, as the UI, the bridge and MCP see it.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Job {
     pub id: String,
     pub url: String,
@@ -38,6 +44,13 @@ pub struct Job {
     pub error: Option<String>,
     pub created: u64,
     pub finished: Option<u64>,
+    /// `queued` and still waiting for a free slot (or for its retry time);
+    /// false once it has a slot and yt-dlp is starting.
+    pub waiting: bool,
+    /// 1 for the first try, 2.. for automatic retries (up to `MAX_ATTEMPTS`).
+    pub attempt: u32,
+    /// Unix seconds when a retry may start.
+    pub retry_at: Option<u64>,
 }
 
 impl Job {
@@ -51,12 +64,219 @@ pub struct JobsInner {
     list: Vec<Job>,
     /// Running process per job, and whether it was cancelled.
     procs: HashMap<String, (u32, bool)>,
+    /// Jobs holding a download slot (from the moment they are picked until
+    /// their final event).
+    active: HashSet<String>,
+    /// Cancel asked while a job had a slot but no process yet.
+    cancel_asked: HashSet<String>,
 }
 
 #[derive(Default)]
 pub struct Jobs(pub Mutex<JobsInner>);
 
 const KEEP_FINISHED: usize = 200;
+/// First try plus three automatic retries.
+pub const MAX_ATTEMPTS: u32 = 4;
+/// Seconds before retry 1, 2, 3.
+const RETRY_DELAYS: [u64; 3] = [5, 15, 45];
+
+fn jobs_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    Some(app.path().app_local_data_dir().ok()?.join("jobs.json"))
+}
+
+/// Writes the job list (atomically: temp file, then rename).
+fn save_jobs(app: &AppHandle) {
+    let Some(path) = jobs_path(app) else { return };
+    let list = app.state::<Jobs>().0.lock().unwrap().list.clone();
+    let Ok(text) = serde_json::to_vec(&list) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Jobs as saved: unfinished ones wait again, from their current attempt.
+fn revive(mut list: Vec<Job>) -> Vec<Job> {
+    for j in list.iter_mut().filter(|j| j.running()) {
+        j.status = "queued".into();
+        j.waiting = true;
+        j.retry_at = None;
+        j.percent = None;
+        j.speed = None;
+        j.eta = None;
+        j.attempt = j.attempt.max(1);
+    }
+    list
+}
+
+/// Loads the saved jobs at startup and clears work folders no unfinished job
+/// owns. Call `pump` once the tools are ready to start them.
+pub fn restore(app: &AppHandle) {
+    let saved: Vec<Job> = jobs_path(app)
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let list = revive(saved);
+    let keep: HashSet<String> = list.iter().filter(|j| j.running()).map(|j| work_dir_name(&j.id)).collect();
+    let root = app.state::<crate::AppState>().settings.lock().unwrap().download_dir.clone();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(WORK_PREFIX) && !keep.contains(&name) && e.path().is_dir() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    app.state::<Jobs>().0.lock().unwrap().list = list;
+}
+
+fn work_dir_name(id: &str) -> String {
+    format!("{WORK_PREFIX}{id}")
+}
+
+/// Starts waiting jobs while there are free slots, oldest first.
+pub fn pump(app: &AppHandle) {
+    let max = app.state::<crate::AppState>().settings.lock().unwrap().max_parallel.clamp(1, 8) as usize;
+    let t = now();
+    let picked: Vec<Job> = {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        let free = max.saturating_sub(inner.active.len());
+        let ids: Vec<String> = inner
+            .list
+            .iter()
+            .filter(|j| j.status == "queued" && j.waiting && j.retry_at.is_none_or(|r| r <= t))
+            .filter(|j| !inner.active.contains(&j.id))
+            .take(free)
+            .map(|j| j.id.clone())
+            .collect();
+        let mut picked = Vec::new();
+        for id in ids {
+            inner.active.insert(id.clone());
+            if let Some(j) = inner.list.iter_mut().find(|j| j.id == id) {
+                j.waiting = false;
+                j.retry_at = None;
+                j.error = None;
+                picked.push(j.clone());
+            }
+        }
+        picked
+    };
+    for job in picked {
+        let _ = app.emit("job", JobEvent { id: job.id.clone(), kind: "begin".into(), job: Some(job.clone()), ..Default::default() });
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(run(app2, job.id));
+    }
+}
+
+/// Runs one job in its slot, then retries it later or reports the end.
+async fn run(app: AppHandle, id: String) {
+    let settings: Settings = app.state::<crate::AppState>().settings.lock().unwrap().clone();
+    let root = std::path::PathBuf::from(&settings.download_dir);
+    let finish = match download(app.clone(), id.clone(), settings).await {
+        Ok(f) => f,
+        Err(e) => Finish { ev: JobEvent { id: id.clone(), kind: "error".into(), message: Some(e), ..Default::default() }, retryable: false, keep_work: false },
+    };
+    let (cancel_asked, attempt) = {
+        let state = app.state::<Jobs>();
+        let mut inner = state.0.lock().unwrap();
+        inner.active.remove(&id);
+        let asked = inner.cancel_asked.remove(&id);
+        (asked, inner.list.iter().find(|j| j.id == id).map_or(1, |j| j.attempt))
+    };
+    let mut ev = finish.ev;
+    if cancel_asked && ev.kind == "error" {
+        ev = JobEvent { id: id.clone(), kind: "cancelled".into(), ..Default::default() };
+    }
+    if ev.kind == "error" && finish.retryable && attempt < MAX_ATTEMPTS {
+        // Keep the work folder and .part files: the retry continues them.
+        let delay = RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)];
+        let job = {
+            let state = app.state::<Jobs>();
+            let mut inner = state.0.lock().unwrap();
+            inner.list.iter_mut().find(|j| j.id == id).map(|j| {
+                j.status = "queued".into();
+                j.waiting = true;
+                j.attempt = attempt + 1;
+                j.retry_at = Some(now() + delay);
+                j.error = ev.message.clone();
+                j.percent = None;
+                j.speed = None;
+                j.eta = None;
+                j.clone()
+            })
+        };
+        let _ = app.emit("job", JobEvent { id: id.clone(), kind: "retry".into(), job, message: ev.message, ..Default::default() });
+        save_jobs(&app);
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            pump(&app2);
+        });
+    } else {
+        if !finish.keep_work {
+            let _ = std::fs::remove_dir_all(root.join(work_dir_name(&id)));
+        }
+        emit(&app, ev);
+    }
+    pump(&app);
+}
+
+/// How a download attempt ended.
+struct Finish {
+    ev: JobEvent,
+    /// The failure looks temporary (network, server, rate limit).
+    retryable: bool,
+    /// Leave the job's work folder (it holds a file that could not be moved).
+    keep_work: bool,
+}
+
+/// Is this yt-dlp error output worth another try later?
+pub fn retryable(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    const PERMANENT: &[&str] = &[
+        "unsupported url",
+        "private video",
+        "video unavailable",
+        "has been removed",
+        "this video is not available",
+        "sign in to confirm your age",
+        "not available in your country",
+        "requested format is not available",
+        "no video formats found",
+        "is not a valid url",
+        "no space left",
+        "permission denied",
+        "http error 403",
+        "http error 404",
+        "http error 410",
+    ];
+    if PERMANENT.iter().any(|p| e.contains(p)) {
+        return false;
+    }
+    const TEMPORARY: &[&str] = &[
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection aborted",
+        "connection refused",
+        "remote end closed",
+        "getaddrinfo failed",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "incompleteread",
+        "http error 5",
+        "http error 429",
+        "too many requests",
+        "unable to download webpage",
+        "giving up after",
+        "winerror 10054",
+    ];
+    TEMPORARY.iter().any(|p| e.contains(p))
+}
 
 pub fn list_jobs(app: &AppHandle) -> Vec<Job> {
     app.state::<Jobs>().0.lock().unwrap().list.clone()
@@ -354,9 +574,9 @@ fn emit(app: &AppHandle, mut ev: JobEvent) {
                 "done" | "error" | "cancelled" => {
                     j.status = ev.kind.clone();
                     j.finished = Some(now());
-                    if ev.kind == "error" {
-                        j.error = ev.message.clone();
-                    }
+                    j.waiting = false;
+                    // A retry that worked leaves no error behind.
+                    j.error = if ev.kind == "error" { ev.message.clone() } else { None };
                     if ev.file.is_some() {
                         j.file = ev.file.clone();
                     }
@@ -366,7 +586,11 @@ fn emit(app: &AppHandle, mut ev: JobEvent) {
             }
         }
     }
+    let persist = ev.kind != "progress";
     let _ = app.emit("job", ev);
+    if persist {
+        save_jobs(app);
+    }
 }
 
 fn new_id() -> String {
@@ -382,12 +606,16 @@ fn new_id() -> String {
 
 /// Registers a job and starts it in the background. Returns its id.
 pub fn start(app: &AppHandle, req: StartRequest) -> String {
-    let settings: Settings = app.state::<crate::AppState>().settings.lock().unwrap().clone();
+    let default_quality = app.state::<crate::AppState>().settings.lock().unwrap().default_quality.clone();
     let quality = match req.quality.as_str() {
-        "" | "default" | "ask" => settings.default_quality.clone(),
+        "" | "default" | "ask" => default_quality,
         q => q.to_string(),
     };
-    let id = req.id.filter(|s| !s.is_empty() && s.len() < 64).unwrap_or_else(new_id);
+    // The id names the job's work folder: letters and digits only.
+    let id = req
+        .id
+        .filter(|s| !s.is_empty() && s.len() < 64 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(new_id);
     let job = Job {
         id: id.clone(),
         url: req.url,
@@ -397,11 +625,22 @@ pub fn start(app: &AppHandle, req: StartRequest) -> String {
         source: req.source.unwrap_or_else(|| "app".into()),
         status: "queued".into(),
         created: now(),
+        waiting: true,
+        attempt: 1,
         ..Default::default()
     };
     {
         let state = app.state::<Jobs>();
         let mut inner = state.0.lock().unwrap();
+        // The same link at the same quality already queued or running: two
+        // yt-dlp would write the same file. Hand back that job instead.
+        if let Some(j) = inner
+            .list
+            .iter()
+            .find(|j| j.running() && j.id != id && j.url == job.url && j.quality == job.quality && j.playlist == job.playlist)
+        {
+            return j.id.clone();
+        }
         inner.list.retain(|j| j.id != id);
         inner.list.push(job.clone());
         // Forget the oldest finished jobs.
@@ -419,14 +658,8 @@ pub fn start(app: &AppHandle, req: StartRequest) -> String {
         }
     }
     let _ = app.emit("job", JobEvent { id: id.clone(), kind: "created".into(), job: Some(job), ..Default::default() });
-
-    let app2 = app.clone();
-    let id2 = id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = download(app2.clone(), id2.clone(), settings).await {
-            emit(&app2, JobEvent { id: id2, kind: "error".into(), message: Some(e), ..Default::default() });
-        }
-    });
+    save_jobs(app);
+    pump(app);
     id
 }
 
@@ -434,7 +667,7 @@ fn parse_f(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok()
 }
 
-async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), String> {
+async fn download(app: AppHandle, id: String, settings: Settings) -> Result<Finish, String> {
     let job = get_job(&app, &id).ok_or("job not found")?;
     let (url, quality, playlist) = (job.url, job.quality, job.playlist);
     let t = tools::resolve(&app);
@@ -459,9 +692,10 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
     // Audio is extracted in a folder of this job's own. In the download
     // folder yt-dlp would take a finished file of the other audio format
     // with the same name (an .mp3 when asked for .m4a of a TikTok video) as
-    // its source, and delete it after converting.
+    // its source, and delete it after converting. The folder is named after
+    // the job, so a retry or a restart continues its partial files.
     let root = std::path::PathBuf::from(&settings.download_dir);
-    let work = quality.starts_with("audio").then(|| root.join(format!("{WORK_PREFIX}{}", new_id())));
+    let work = quality.starts_with("audio").then(|| root.join(work_dir_name(&id)));
     cmd.arg("-P")
         .arg(work.as_ref().unwrap_or(&root))
         .args(["-o", &template])
@@ -476,6 +710,10 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
             "4",
             "--retries",
             "5",
+            "--fragment-retries",
+            "10",
+            "--socket-timeout",
+            "30",
             "--extractor-retries",
             "3",
             "--progress-template",
@@ -496,7 +734,17 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
 
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start yt-dlp: {e}"))?;
     if let Some(pid) = child.id() {
-        app.state::<Jobs>().0.lock().unwrap().procs.insert(id.clone(), (pid, false));
+        let asked = {
+            let state = app.state::<Jobs>();
+            let mut inner = state.0.lock().unwrap();
+            let asked = inner.cancel_asked.remove(&id);
+            inner.procs.insert(id.clone(), (pid, asked));
+            asked
+        };
+        // Cancelled while yt-dlp was starting.
+        if asked {
+            kill_tree(pid);
+        }
     }
     emit(&app, JobEvent { id: id.clone(), kind: "queued".into(), ..Default::default() });
 
@@ -588,11 +836,9 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         .procs
         .remove(&id)
         .is_some_and(|(_, c)| c);
-    // Whatever is left in the job's own folder is unfinished or intermediate.
-    if let (Some(w), None) = (&work, &move_error) {
-        let _ = std::fs::remove_dir_all(w);
-    }
-
+    // A file that could not be moved stays in the job's own folder.
+    let keep_work = move_error.is_some();
+    let mut retry = false;
     let ev = if let Some(msg) = move_error {
         JobEvent { id, kind: "error".into(), message: Some(msg), ..Default::default() }
     } else if cancelled {
@@ -610,11 +856,12 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         let mut msg = last_error(&stderr);
         if status.success() {
             msg = "Nothing was downloaded (already downloaded or no matching format).".into();
+        } else {
+            retry = retryable(&stderr);
         }
         JobEvent { id, kind: "error".into(), message: Some(msg), ..Default::default() }
     };
-    emit(&app, ev);
-    Ok(())
+    Ok(Finish { ev, retryable: retry, keep_work })
 }
 
 /// Folders (in the download folder) where audio downloads are made; the
@@ -665,20 +912,47 @@ fn remove_partials(target: &std::path::Path) {
     }
 }
 
-/// Stops a running job. Returns false if it was not running.
+/// Removes finished jobs from the list (the UI's Remove / Clear finished).
+/// Running ones are kept.
+pub fn forget(app: &AppHandle, ids: &[String]) {
+    app.state::<Jobs>().0.lock().unwrap().list.retain(|j| j.running() || !ids.contains(&j.id));
+    save_jobs(app);
+}
+
+/// Stops a job: kills its yt-dlp, or takes it out of the queue. Returns
+/// false if it had already finished.
 pub fn cancel(app: &AppHandle, id: &str) -> Result<bool, String> {
     let pid = {
         let state = app.state::<Jobs>();
         let mut inner = state.0.lock().unwrap();
-        match inner.procs.get_mut(id) {
-            Some(entry) => {
-                entry.1 = true;
-                entry.0
-            }
-            None => return Ok(false),
+        if let Some(entry) = inner.procs.get_mut(id) {
+            entry.1 = true;
+            entry.0
+        } else if inner.active.contains(id) {
+            // Has a slot, yt-dlp not started yet: `download` kills it on start.
+            inner.cancel_asked.insert(id.to_string());
+            return Ok(true);
+        } else {
+            let Some(j) = inner.list.iter_mut().find(|j| j.id == id && j.status == "queued") else {
+                return Ok(false);
+            };
+            j.status = "cancelled".into();
+            j.waiting = false;
+            j.retry_at = None;
+            j.finished = Some(now());
+            let job = j.clone();
+            drop(inner);
+            let _ = app.emit("job", JobEvent { id: id.to_string(), kind: "cancelled".into(), job: Some(job), ..Default::default() });
+            save_jobs(app);
+            return Ok(true);
         }
     };
-    // yt-dlp.exe is a PyInstaller bundle that spawns a child, so kill the tree.
+    kill_tree(pid);
+    Ok(true)
+}
+
+/// yt-dlp.exe is a PyInstaller bundle that spawns a child, so kill the tree.
+fn kill_tree(pid: u32) {
     let mut cmd = std::process::Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
     #[cfg(windows)]
@@ -686,13 +960,35 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<bool, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(tools::CREATE_NO_WINDOW);
     }
-    cmd.output().map_err(|e| e.to_string())?;
-    Ok(true)
+    let _ = cmd.output();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::settle;
+    use super::{retryable, revive, settle, Job};
+
+    #[test]
+    fn retry_only_temporary_failures() {
+        assert!(retryable("ERROR: [youtube] x: Unable to download webpage: The read operation timed out"));
+        assert!(retryable("ERROR: unable to download video data: HTTP Error 503: Service Unavailable"));
+        assert!(retryable("ERROR: HTTP Error 429: Too Many Requests"));
+        assert!(retryable("[download] Got error: [WinError 10054] An existing connection was forcibly closed"));
+        assert!(!retryable("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
+        assert!(!retryable("ERROR: Unsupported URL: https://example.com/"));
+        assert!(!retryable("ERROR: unable to download video data: HTTP Error 404: Not Found"));
+        assert!(!retryable("ERROR: [youtube] x: Video unavailable. Unable to download webpage: timed out"));
+        assert!(!retryable("ERROR: Postprocessing: Conversion failed!"));
+    }
+
+    #[test]
+    fn revive_requeues_unfinished_only() {
+        let job = |id: &str, status: &str| Job { id: id.into(), status: status.into(), percent: Some(50.0), ..Default::default() };
+        let list = revive(vec![job("a", "progress"), job("b", "done"), job("c", "queued"), job("d", "processing")]);
+        let st: Vec<_> = list.iter().map(|j| (j.id.as_str(), j.status.as_str(), j.waiting, j.attempt)).collect();
+        assert_eq!(st, [("a", "queued", true, 1), ("b", "done", false, 0), ("c", "queued", true, 1), ("d", "queued", true, 1)]);
+        assert_eq!(list[0].percent, None);
+        assert_eq!(list[1].percent, Some(50.0));
+    }
 
     #[test]
     fn settle_moves_into_root_keeping_other_files() {

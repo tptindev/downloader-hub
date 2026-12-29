@@ -241,9 +241,16 @@ $("#dlBtn").addEventListener("click", () => {
 // ------------------------------------------------------------------ jobs
 function startDownload({ url, title, quality, playlist = false, thumbnail, site }) {
   const id = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  state.jobs.set(id, { id, url, title: title || url, quality, playlist, thumbnail, site: site || siteOf(url), status: "queued", started: Date.now() });
+  state.jobs.set(id, { id, url, title: title || url, quality, playlist, thumbnail, site: site || siteOf(url), status: "queued", waiting: true, attempt: 1, started: Date.now() });
   renderJobs();
-  invoke("start_download", { id, url, quality, playlist, title: title || null });
+  invoke("start_download", { id, url, quality, playlist, title: title || null }).then((got) => {
+    // Same link already downloading: the app keeps the one job.
+    if (got && got !== id) {
+      state.jobs.delete(id);
+      renderJobs();
+      toast(t("job.already"));
+    }
+  });
   return id;
 }
 
@@ -256,12 +263,31 @@ function adoptJob(job) {
     site: siteOf(job.url), status, percent: job.percent, speed: job.speed, eta: job.eta,
     downloaded: job.downloaded, total: job.total, stream: job.stream, index: job.index, count: job.count,
     file: job.file, files: (job.files || []).length, message: job.error, source: job.source, started: job.created * 1000,
+    waiting: job.waiting, attempt: job.attempt, retryAt: job.retry_at,
   });
+}
+
+// Queue state from the backend: waiting for a slot / for a retry.
+function syncQueue(j, job) {
+  if (!job) return;
+  j.status = job.status;
+  j.waiting = job.waiting;
+  j.attempt = job.attempt;
+  j.retryAt = job.retry_at;
+  if (job.error) j.message = job.error;
 }
 
 function jobStatusText(j) {
   switch (j.status) {
-    case "queued": return t("job.queued");
+    case "queued": {
+      if (!j.waiting) return t("job.queued");
+      if (j.attempt > 1) {
+        const left = j.retryAt ? Math.max(0, Math.round(j.retryAt - Date.now() / 1000)) : 0;
+        const n = `${j.attempt - 1}/${MAX_RETRIES}`;
+        return left ? t("job.retryIn", { n, s: left }) : t("job.retrying", { n });
+      }
+      return t("job.waiting");
+    }
     case "progress": {
       const bits = [];
       let label = t("job.downloading");
@@ -283,6 +309,12 @@ function jobStatusText(j) {
   }
   return "";
 }
+
+const MAX_RETRIES = 3;
+// Retry countdowns tick once a second while any job waits for one.
+setInterval(() => {
+  for (const j of state.jobs.values()) if (j.status === "queued" && j.waiting && j.attempt > 1) return scheduleRender();
+}, 1000);
 
 function renderJobs() {
   const list = [...state.jobs.values()].reverse();
@@ -327,12 +359,14 @@ $("#jobs").addEventListener("click", (e) => {
     case "play": window.library.playPath(j.file); break;
     case "open": invoke("open_path", { path: j.file }).catch((err) => toast(String(err))); break;
     case "folder": invoke("reveal_path", { path: j.file }).catch((err) => toast(String(err))); break;
-    case "retry": state.jobs.delete(j.id); startDownload(j); break;
-    case "remove": state.jobs.delete(j.id); renderJobs(); break;
+    case "retry": state.jobs.delete(j.id); invoke("forget_jobs", { ids: [j.id] }); startDownload(j); break;
+    case "remove": state.jobs.delete(j.id); invoke("forget_jobs", { ids: [j.id] }); renderJobs(); break;
   }
 });
 $("#clearDone").addEventListener("click", () => {
-  for (const [id, j] of state.jobs) if (!["queued", "progress", "processing"].includes(j.status)) state.jobs.delete(id);
+  const ids = [];
+  for (const [id, j] of state.jobs) if (!["queued", "progress", "processing"].includes(j.status)) { state.jobs.delete(id); ids.push(id); }
+  invoke("forget_jobs", { ids });
   renderJobs();
 });
 
@@ -348,7 +382,9 @@ listen("job", ({ payload: ev }) => {
   const j = state.jobs.get(ev.id);
   if (!j) return;
   switch (ev.kind) {
-    case "queued": break;
+    case "queued": j.waiting = false; break;
+    case "begin": syncQueue(j, ev.job); break;
+    case "retry": syncQueue(j, ev.job); break;
     case "start":
       if (ev.title && !j.playlist) j.title = ev.title;
       j.index = ev.index; j.count = ev.count;
@@ -367,7 +403,7 @@ listen("job", ({ payload: ev }) => {
         invoke("notify", { title: t("job.done"), body: j.title });
       }
       break;
-    case "cancelled": j.status = "cancelled"; break;
+    case "cancelled": j.status = "cancelled"; j.waiting = false; break;
     case "error": j.status = "error"; j.message = ev.message; break;
   }
   scheduleRender();
@@ -462,7 +498,10 @@ async function saveSettings(patch) {
 }
 
 $$("[data-key]").forEach((el) =>
-  el.addEventListener("change", () => saveSettings({ [el.dataset.key]: el.type === "checkbox" ? el.checked : el.value })),
+  el.addEventListener("change", () => {
+    const v = el.type === "checkbox" ? el.checked : "num" in el.dataset ? Number(el.value) : el.value;
+    saveSettings({ [el.dataset.key]: v });
+  }),
 );
 $("#changeFolder").addEventListener("click", async () => {
   const dir = await invoke("pick_folder");
