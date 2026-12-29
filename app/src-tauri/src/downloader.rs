@@ -456,8 +456,14 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         format!("{site}%(title).120B [%(id)s]{suffix}.%(ext)s")
     };
 
+    // Audio is extracted in a folder of this job's own. In the download
+    // folder yt-dlp would take a finished file of the other audio format
+    // with the same name (an .mp3 when asked for .m4a of a TikTok video) as
+    // its source, and delete it after converting.
+    let root = std::path::PathBuf::from(&settings.download_dir);
+    let work = quality.starts_with("audio").then(|| root.join(format!("{WORK_PREFIX}{}", new_id())));
     cmd.arg("-P")
-        .arg(&settings.download_dir)
+        .arg(work.as_ref().unwrap_or(&root))
         .args(["-o", &template])
         .args(format_args(&quality, settings.prefer_h264))
         .args([
@@ -514,6 +520,7 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
     let mut targets: Vec<String> = Vec::new();
     // Set by the dlh plugin: a TikTok shop video it could not get the picture of.
     let mut shop_audio_only = false;
+    let mut move_error: Option<String> = None;
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("DLH_P|") {
@@ -556,8 +563,18 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         } else if let Some(flag) = line.strip_prefix("DLH_SHOP|") {
             shop_audio_only = flag == "True" && files.last().is_some_and(|f| is_audio_file(f));
         } else if let Some(file) = line.strip_prefix("DLH_FILE|") {
-            files.push(file.to_string());
-            emit(&app, JobEvent { id: id.clone(), kind: "file".into(), file: Some(file.into()), ..Default::default() });
+            let file = match &work {
+                Some(w) => match settle(w, &root, file) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        move_error = Some(e);
+                        continue;
+                    }
+                },
+                None => file.to_string(),
+            };
+            emit(&app, JobEvent { id: id.clone(), kind: "file".into(), file: Some(file.clone()), ..Default::default() });
+            files.push(file);
         }
     }
 
@@ -571,8 +588,14 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
         .procs
         .remove(&id)
         .is_some_and(|(_, c)| c);
+    // Whatever is left in the job's own folder is unfinished or intermediate.
+    if let (Some(w), None) = (&work, &move_error) {
+        let _ = std::fs::remove_dir_all(w);
+    }
 
-    let ev = if cancelled {
+    let ev = if let Some(msg) = move_error {
+        JobEvent { id, kind: "error".into(), message: Some(msg), ..Default::default() }
+    } else if cancelled {
         for t in &targets {
             remove_partials(std::path::Path::new(t));
         }
@@ -592,6 +615,23 @@ async fn download(app: AppHandle, id: String, settings: Settings) -> Result<(), 
     };
     emit(&app, ev);
     Ok(())
+}
+
+/// Folders (in the download folder) where audio downloads are made; the
+/// Library does not list what is inside them.
+pub const WORK_PREFIX: &str = ".dlh-work-";
+
+/// Moves a finished file from a job's own folder `work` to the same place
+/// under `root`, replacing a file of that name (the same download again).
+fn settle(work: &std::path::Path, root: &std::path::Path, file: &str) -> Result<String, String> {
+    let from = std::path::Path::new(file);
+    let rel = from.strip_prefix(work).map_err(|_| format!("Unexpected file location: {file}"))?;
+    let to = root.join(rel);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create folder {}: {e}", dir.display()))?;
+    }
+    std::fs::rename(from, &to).map_err(|e| format!("Cannot move the file into {}: {e}", to.display()))?;
+    Ok(to.to_string_lossy().into_owned())
 }
 
 /// The UI translates this exact message (`job.tiktokShop`).
@@ -648,4 +688,29 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<bool, String> {
     }
     cmd.output().map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle;
+
+    #[test]
+    fn settle_moves_into_root_keeping_other_files() {
+        let base = std::env::temp_dir().join(format!("dlh-settle-{}", std::process::id()));
+        let root = base.join("dl");
+        let work = root.join(".dlh-work-x");
+        std::fs::create_dir_all(work.join("TikTok")).unwrap();
+        std::fs::create_dir_all(root.join("TikTok")).unwrap();
+        std::fs::write(root.join("TikTok").join("a [1].mp3"), b"mp3").unwrap();
+        std::fs::write(root.join("TikTok").join("a [1].m4a"), b"old").unwrap();
+        let src = work.join("TikTok").join("a [1].m4a");
+        std::fs::write(&src, b"new").unwrap();
+        let out = settle(&work, &root, &src.to_string_lossy()).unwrap();
+        assert_eq!(std::path::Path::new(&out), root.join("TikTok").join("a [1].m4a"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("TikTok").join("a [1].mp3")).unwrap(), b"mp3");
+        assert!(!src.exists());
+        assert!(settle(&work, &root, &base.join("elsewhere.mp3").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

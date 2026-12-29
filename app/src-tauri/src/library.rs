@@ -38,7 +38,8 @@ fn walk(root: &Path, dir: &Path, depth: u32, out: &mut Vec<MediaFile>) {
         let p = e.path();
         let Ok(meta) = e.metadata() else { continue };
         if meta.is_dir() {
-            if depth < 4 {
+            let unfinished = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(crate::downloader::WORK_PREFIX));
+            if depth < 4 && !unfinished {
                 walk(root, &p, depth + 1, out);
             }
             continue;
