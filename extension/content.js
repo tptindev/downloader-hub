@@ -54,7 +54,11 @@
       :host { all: initial; }
       * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
       .wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+      .wrap.down { flex-direction: column-reverse; }
+      .wrap.left { align-items: flex-start; }
+      .btn { position: relative; }
       .fab {
+        touch-action: none; user-select: none; -webkit-user-select: none;
         display: flex; align-items: center; gap: 8px; cursor: pointer; border: 0;
         background: linear-gradient(135deg,#7c5cff 0%,#e14bd8 55%,#ff7a59 100%); color: #fff;
         font-size: 14px; font-weight: 600; padding: 10px 16px 10px 12px; border-radius: 999px;
@@ -62,10 +66,12 @@
         transition: transform .12s, filter .12s;
       }
       .fab:hover { filter: brightness(1.08); transform: translateY(-1px); }
+      .wrap.dragging .fab { cursor: grabbing; transform: scale(1.04); transition: none; }
       .fab svg { width: 18px; height: 18px; fill: none; stroke: #fff; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
       .close { position: absolute; top: -6px; left: -6px; width: 18px; height: 18px; border-radius: 50%; border: 0; cursor: pointer;
         background: #22263a; color: #aab; font-size: 12px; line-height: 18px; padding: 0; display: none; }
-      .wrap:hover .close { display: block; }
+      .btn:hover .close { display: block; }
+      .wrap.dragging .close { display: none; }
       .menu { background: #171a24; border: 1px solid #2e3448; border-radius: 12px; padding: 6px; min-width: 190px;
         box-shadow: 0 16px 40px rgba(0,0,0,.45); display: none; }
       .menu.open { display: block; }
@@ -80,13 +86,17 @@
     <div class="wrap">
       <div class="toast"></div>
       <div class="menu">${OPTIONS.map(([k, l]) => `<button data-q="${k}">${l}</button>`).join("")}</div>
-      <button class="close" title="Hide on this page">×</button>
-      <button class="fab" title="Download with Downloader Hub">
-        <svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
-        <span>Download</span>
-      </button>
+      <div class="btn">
+        <button class="close" title="Hide on this page">×</button>
+        <button class="fab" title="Download with Downloader Hub (drag to move, double-click to reset)">
+          <svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
+          <span>Download</span>
+        </button>
+      </div>
     </div>`;
 
+  const wrap = root.querySelector(".wrap");
+  const btn = root.querySelector(".btn");
   const fab = root.querySelector(".fab");
   const menu = root.querySelector(".menu");
   const toastEl = root.querySelector(".toast");
@@ -100,8 +110,100 @@
     toastTimer = setTimeout(() => (toastEl.className = "toast"), 3200);
   }
 
+  // ---- Drag to move. Position is remembered per site, anchored to the nearest corner
+  // so it stays put when the window is resized. Menu/toast open towards the free side.
+  const DEFAULT_POS = { h: "right", dx: 20, v: "bottom", dy: 24 };
+  const siteKey = location.hostname.replace(/^www\.|^m\./, "");
+  let pos = DEFAULT_POS;
+  let drag = null;
+  let suppressClick = false;
+
+  function btnSize() {
+    const r = btn.getBoundingClientRect();
+    return { w: r.width || 120, h: r.height || 40 };
+  }
+  // Keep 6px from each edge so the "×" (at -6,-6) stays visible.
+  function clamp(v, max) { return Math.max(6, Math.min(v, Math.max(6, max - 6))); }
+
+  function applyPos() {
+    const { w, h } = btnSize();
+    const dx = clamp(pos.dx, innerWidth - w);
+    const dy = clamp(pos.dy, innerHeight - h);
+    host.style.left = host.style.right = host.style.top = host.style.bottom = "auto";
+    host.style[pos.h] = dx + "px";
+    host.style[pos.v] = dy + "px";
+    wrap.classList.toggle("left", pos.h === "left");
+    wrap.classList.toggle("down", pos.v === "top");
+  }
+
+  function savePos() {
+    chrome.storage.local.get({ fabPos: {} }, ({ fabPos }) => {
+      if (pos === DEFAULT_POS) delete fabPos[siteKey];
+      else fabPos[siteKey] = pos;
+      chrome.storage.local.set({ fabPos });
+    });
+  }
+
+  chrome.storage.local.get({ fabPos: {} }, ({ fabPos }) => {
+    if (fabPos[siteKey]) { pos = fabPos[siteKey]; applyPos(); }
+  });
+  addEventListener("resize", () => { if (host.isConnected) applyPos(); });
+
+  fab.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); // stop the page's native drag of a link/image under the pointer
+    const r = btn.getBoundingClientRect();
+    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false };
+    fab.setPointerCapture(e.pointerId);
+  });
+  fab.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.moved) {
+      if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 5) return;
+      drag.moved = true;
+      menu.classList.remove("open");
+      toastEl.className = "toast";
+      wrap.classList.add("dragging");
+      wrap.classList.remove("down", "left");
+    }
+    const { w, h } = btnSize();
+    host.style.right = host.style.bottom = "auto";
+    host.style.left = clamp(e.clientX - drag.ox, innerWidth - w) + "px";
+    host.style.top = clamp(e.clientY - drag.oy, innerHeight - h) + "px";
+  });
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const moved = drag.moved;
+    drag = null;
+    if (!moved) return;
+    suppressClick = true;
+    setTimeout(() => (suppressClick = false), 0);
+    wrap.classList.remove("dragging");
+    const r = btn.getBoundingClientRect();
+    const right = r.left + r.width / 2 > innerWidth / 2;
+    const bottom = r.top + r.height / 2 > innerHeight / 2;
+    pos = {
+      h: right ? "right" : "left",
+      dx: Math.round(right ? innerWidth - r.right : r.left),
+      v: bottom ? "bottom" : "top",
+      dy: Math.round(bottom ? innerHeight - r.bottom : r.top),
+    };
+    applyPos();
+    savePos();
+  }
+  fab.addEventListener("pointerup", endDrag);
+  fab.addEventListener("pointercancel", endDrag);
+  fab.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    menu.classList.remove("open");
+    pos = DEFAULT_POS;
+    applyPos();
+    savePos();
+  });
+
   fab.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (suppressClick) { suppressClick = false; return; }
     menu.classList.toggle("open");
   });
   root.querySelector(".close").addEventListener("click", (e) => {
@@ -131,7 +233,7 @@
 
   function update() {
     const show = enabled && isVideoPage() && hiddenFor !== location.href;
-    if (show && !host.isConnected) document.documentElement.appendChild(host);
+    if (show && !host.isConnected) { document.documentElement.appendChild(host); applyPos(); }
     if (!show && host.isConnected) host.remove();
   }
 
